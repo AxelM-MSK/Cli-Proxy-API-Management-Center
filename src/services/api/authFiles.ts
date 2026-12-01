@@ -1,5 +1,5 @@
 /**
- * 认证文件与 OAuth 排除模型相关 API
+ * Auth files and OAuth excluded-model API
  */
 
 import { apiClient } from './client';
@@ -44,6 +44,7 @@ export type AuthFileFieldsPatch = {
   'disable-cooling'?: boolean;
   websockets?: boolean;
   using_api?: boolean;
+  use_siwc?: boolean;
   note?: string;
   excluded_models?: string[];
   'excluded-models'?: string[];
@@ -118,17 +119,28 @@ const normalizeBatchUploadResponse = (
   payload: AuthFileBatchUploadResponse | undefined,
   requestedNames: string[]
 ): AuthFileBatchUploadResult => {
+  // The v8 single-file handler acknowledges success without a file list.
+  if (
+    requestedNames.length === 1 &&
+    payload?.status === 'ok' &&
+    payload.uploaded === undefined &&
+    payload.files === undefined &&
+    payload.failed === undefined
+  ) {
+    return { status: 'ok', uploaded: 1, files: requestedNames, failed: [] };
+  }
   const failed = normalizeBatchFailures(payload?.failed);
-  const filesFromPayload = normalizeBatchFileNames(payload?.files);
-  // Backend single-file success path returns only {status:"ok"} (auth_files.go:680).
-  // Derive count + names from the request when no failures and counts are absent.
-  const inferFromRequest = payload?.uploaded === undefined && failed.length === 0;
-  return {
-    status: payload?.status ?? (failed.length > 0 ? 'partial' : 'ok'),
-    uploaded: payload?.uploaded ?? (inferFromRequest ? requestedNames.length : 0),
-    files: filesFromPayload.length ? filesFromPayload : inferFromRequest ? [...requestedNames] : [],
-    failed,
-  };
+  if (
+    !payload ||
+    payload.status !== (failed.length ? 'partial' : 'ok') ||
+    !Array.isArray(payload.files) ||
+    !payload.files.every((name) => typeof name === 'string') ||
+    payload.uploaded !== payload.files.length ||
+    payload.uploaded + failed.length !== requestedNames.length
+  ) {
+    throw new TypeError('Invalid credential upload receipt');
+  }
+  return { status: payload.status, uploaded: payload.uploaded, files: payload.files, failed };
 };
 
 const normalizeBatchDeleteResponse = (
@@ -137,12 +149,27 @@ const normalizeBatchDeleteResponse = (
 ): AuthFileBatchDeleteResult => {
   const failed = normalizeBatchFailures(payload?.failed);
   const filesFromPayload = normalizeBatchFileNames(payload?.files);
-  // Backend single-name delete returns only {status:"ok"} (auth_files.go:794).
-  const inferFromRequest = payload?.deleted === undefined && failed.length === 0;
+  // Only the single-name endpoint confirms success without returning names or a count.
+  const singleOk =
+    requestedNames.length === 1 &&
+    payload?.status === 'ok' &&
+    payload.deleted === undefined &&
+    payload.files === undefined &&
+    failed.length === 0;
+  const requested = new Set(requestedNames);
+  const failedNames = new Set(failed.map((item) => item.name));
+  const confirmed = filesFromPayload.filter(
+    (name) => requested.has(name) && !failedNames.has(name)
+  );
+  const files = singleOk
+    ? [...requestedNames]
+    : payload?.deleted === filesFromPayload.length
+      ? confirmed
+      : [];
   return {
     status: payload?.status ?? (failed.length > 0 ? 'partial' : 'ok'),
-    deleted: payload?.deleted ?? (inferFromRequest ? requestedNames.length : 0),
-    files: filesFromPayload.length ? filesFromPayload : inferFromRequest ? [...requestedNames] : [],
+    deleted: files.length,
+    files,
     failed,
   };
 };
@@ -260,9 +287,9 @@ const readBooleanField = (value: unknown): boolean | undefined => {
 };
 
 /**
- * 契约边界归一化：把后端 kebab/snake_case 生字段填充到 AuthFileItem 声明的
- * camelCase 字段上。原始字段全部透传——quota resolvers 仍直接读
- * plan_type / id_token / metadata / attributes 等生字段。
+ * Normalize backend kebab/snake_case fields into AuthFileItem camelCase fields.
+ * Preserve raw fields for quota resolvers that read plan_type, id_token,
+ * metadata and attributes directly.
  */
 const normalizeAuthFileEntry = (
   entry: AuthFileEntry,
@@ -274,8 +301,7 @@ const normalizeAuthFileEntry = (
   const statusMessage = readTextField(entry, 'status_message') || declaredStatusMessage;
   const note = readTextField(entry, 'note');
   const email = readTextField(entry, 'email');
-  // account / account_type 故意不归一化：api-key 类凭证的 account 就是 API key 本身
-  // （sdk/cliproxy/auth/types.go AccountInfo），不能进入展示与搜索路径。
+  // Never normalize account/account_type: API-key credentials expose secrets there.
   const projectId = readTextField(entry, 'project_id');
   const modified = readDateField(entry);
   const priority = readIntegerField(entry['priority']);
@@ -288,6 +314,10 @@ const normalizeAuthFileEntry = (
 
   return {
     ...entry,
+    siwcBindSupported: entry.siwc_bind_supported === true,
+    useSiwc: entry.use_siwc === true,
+    siwcBound: entry.siwc_bound === true,
+    siwcExpiresAt: readTextField(entry, 'siwc_expires_at') || undefined,
     cooldownSnapshot: normalizeAuthFileCooldowns(entry.cooldowns, observedAt, receivedAtMs),
     runtimeOnly: readRuntimeOnlyField(entry),
     authIndex: normalizeRecentRequestAuthIndex(entry['auth_index'] ?? entry.authIndex),
@@ -311,19 +341,20 @@ export const normalizeAuthFilesResponse = (
   payload: AuthFilesResponse,
   receivedAtMs = Date.now()
 ): AuthFilesResponse => {
-  const observedAt = normalizeCooldownTimestamp(payload?.observed_at);
-  const files = Array.isArray(payload?.files) ? payload.files : [];
+  if (!Array.isArray(payload?.files)) throw new TypeError('Invalid credential list response');
+  const observedAt = normalizeCooldownTimestamp(payload.observed_at);
+  const files = payload.files;
   const grouped = new Map<string, AuthFileEntry[]>();
 
   files.forEach((entry) => {
-    const name = readTextField(entry, 'name');
-    const key = name
-      ? getQuotaCacheKey({
-          ...entry,
-          name,
-          authIndex: normalizeRecentRequestAuthIndex(entry['auth_index'] ?? entry.authIndex),
-        })
-      : JSON.stringify(entry);
+    if (!isRecord(entry) || typeof entry.name !== 'string' || !entry.name.trim()) {
+      throw new TypeError('Invalid credential list entry');
+    }
+    const key = getQuotaCacheKey({
+      ...entry,
+      name: entry.name.trim(),
+      authIndex: normalizeRecentRequestAuthIndex(entry['auth_index'] ?? entry.authIndex),
+    });
     const bucket = grouped.get(key);
     if (bucket) {
       bucket.push(entry);
@@ -416,6 +447,9 @@ export const normalizeOauthModelAlias = (
         const forceMappingValue = entry['force-mapping'] ?? entry.forceMapping;
         const normalizedEntry: OAuthModelAliasEntry = { name, alias };
         if (fork) normalizedEntry.fork = true;
+        const displayName = entry['display-name'] ?? entry.displayName;
+        if (typeof displayName === 'string') normalizedEntry.displayName = displayName;
+        if (typeof entry.openapi === 'boolean') normalizedEntry.openapi = entry.openapi;
         if (typeof forceMappingValue === 'boolean') {
           normalizedEntry.forceMapping = forceMappingValue;
         }
@@ -447,6 +481,8 @@ export const serializeOauthModelAliases = (
       alias: entry.alias,
     };
     if (entry.fork) payload.fork = true;
+    if (entry.displayName !== undefined) payload['display-name'] = entry.displayName;
+    if (entry.openapi !== undefined) payload.openapi = entry.openapi;
     if (typeof entry.forceMapping === 'boolean') {
       payload['force-mapping'] = entry.forceMapping;
     }
@@ -479,13 +515,27 @@ function queueOauthMapWrite(path: string, write: () => Promise<void>): Promise<v
   return pending;
 }
 
-async function updateOauthProviderMap(path: string, provider: string, value?: unknown) {
+async function updateOauthProviderMap(
+  field: 'model-alias' | 'excluded-models',
+  provider: string,
+  value?: unknown
+) {
+  const path = `/config/oauth/${field}`;
   const key = normalizeOAuthProviderKey(provider);
   if (!key) throw new Error('Invalid OAuth provider');
   return queueOauthMapWrite(path, async () => {
     const assertConnection = guardConfigConnection();
-    const current = await getConfigValue<unknown>(path, {});
+    // A missing subpath returns 404 without an ETag. Read both the map and the
+    // version from the same root snapshot, including when creating the first entry.
+    const client = apiClient.captureConnection();
+    const { data, headers } = await client.getRaw('/config');
     assertConnection();
+    const etag: unknown = headers.etag;
+    if (typeof etag !== 'string' || !etag.trim()) throw new Error('Missing config ETag');
+    if (!isRecord(data) || (data.oauth != null && !isRecord(data.oauth))) {
+      throw new Error('Invalid OAuth configuration');
+    }
+    const current: unknown = data.oauth?.[field];
     if (current != null && !isRecord(current)) throw new Error('Invalid OAuth configuration map');
     // v8 reads preserve YAML key spelling. The UI groups normalized providers, so
     // remove every spelling of this provider, preserving unrelated entries verbatim.
@@ -500,7 +550,8 @@ async function updateOauthProviderMap(path: string, provider: string, value?: un
         writable: true,
       });
     }
-    await apiClient.put(path, next);
+    await client.put(path, next, { headers: { 'If-Match': etag } });
+    assertConnection();
   });
 }
 
@@ -607,8 +658,6 @@ export const authFilesApi = {
 
   deleteFile: (name: string) => authFilesApi.deleteFiles([name]),
 
-  deleteAll: () => apiClient.delete('/credentials', { params: { all: true } }),
-
   download: async (name: string): Promise<Blob> => {
     const response = await apiClient.getRaw(
       `/credentials/download?name=${encodeURIComponent(name)}`,
@@ -624,24 +673,24 @@ export const authFilesApi = {
     return blob.text();
   },
 
-  // OAuth 排除模型
+  // OAuth excluded models
   async getOauthExcludedModels(): Promise<Record<string, string[]>> {
     const data = await getConfigValue(OAUTH_EXCLUDED_MODELS_ENDPOINT, {});
     return normalizeOauthExcludedModels(data);
   },
 
   saveOauthExcludedModels: (provider: string, models: string[]) =>
-    updateOauthProviderMap(OAUTH_EXCLUDED_MODELS_ENDPOINT, provider, models),
+    updateOauthProviderMap('excluded-models', provider, models),
 
   deleteOauthExcludedEntry: (provider: string) =>
-    updateOauthProviderMap(OAUTH_EXCLUDED_MODELS_ENDPOINT, provider),
+    updateOauthProviderMap('excluded-models', provider),
 
   replaceOauthExcludedModels: (map: Record<string, string[]>) =>
     queueOauthMapWrite(OAUTH_EXCLUDED_MODELS_ENDPOINT, async () => {
       await apiClient.put(OAUTH_EXCLUDED_MODELS_ENDPOINT, normalizeOauthExcludedModels(map));
     }),
 
-  // OAuth 模型别名
+  // OAuth model aliases
   async getOauthModelAlias(): Promise<Record<string, OAuthModelAliasEntry[]>> {
     const data = await getConfigValue(OAUTH_MODEL_ALIAS_ENDPOINT, {});
     return normalizeOauthModelAlias(data);
@@ -652,16 +701,16 @@ export const authFilesApi = {
     const normalizedAliases =
       normalizeOauthModelAlias({ [normalizedChannel]: aliases })[normalizedChannel] ?? [];
     await updateOauthProviderMap(
-      OAUTH_MODEL_ALIAS_ENDPOINT,
+      'model-alias',
       normalizedChannel,
       serializeOauthModelAliases(normalizedAliases)
     );
   },
 
   deleteOauthModelAlias: (channel: string) =>
-    updateOauthProviderMap(OAUTH_MODEL_ALIAS_ENDPOINT, channel),
+    updateOauthProviderMap('model-alias', channel),
 
-  // 获取认证凭证支持的模型
+  // Get models supported by the credential
   async getModelsForAuthFile(
     name: string
   ): Promise<{ id: string; display_name?: string; type?: string; owned_by?: string }[]> {
@@ -674,7 +723,7 @@ export const authFilesApi = {
       : [];
   },
 
-  // 获取指定 channel 的模型定义
+  // Get model definitions for the specified channel
   async getModelDefinitions(
     channel: string
   ): Promise<{ id: string; display_name?: string; type?: string; owned_by?: string }[]> {
