@@ -4,14 +4,6 @@ import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconRefreshCw } from '@/components/ui/icons';
 import { Select } from '@/components/ui/Select';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/Table';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { formatDateTimeValue } from '@/utils/format';
 import { compactNumber } from '@/features/quota/foundryUsage';
@@ -40,7 +32,7 @@ function TotalsCells({ totals }: { totals: UsageTotals }) {
   const { t, i18n } = useTranslation();
   return (
     <>
-      <TableCell alignRight>
+      <td>
         {compactNumber(totals.requests)}
         {totals.errors > 0 && (
           <span className={styles.errors}>
@@ -48,22 +40,22 @@ function TotalsCells({ totals }: { totals: UsageTotals }) {
             {t('gateway_usage.errors', { count: totals.errors })}
           </span>
         )}
-      </TableCell>
-      <TableCell alignRight>{compactNumber(totals.inputTokens)}</TableCell>
-      <TableCell alignRight>{compactNumber(totals.cachedInputTokens)}</TableCell>
-      <TableCell alignRight>{compactNumber(totals.cacheWriteTokens)}</TableCell>
-      <TableCell alignRight>{compactNumber(totals.outputTokens)}</TableCell>
-      <TableCell alignRight className={styles.strong}>
+      </td>
+      <td>{compactNumber(totals.inputTokens)}</td>
+      <td>{compactNumber(totals.cachedInputTokens)}</td>
+      <td>{compactNumber(totals.cacheWriteTokens)}</td>
+      <td>{compactNumber(totals.outputTokens)}</td>
+      <td className={styles.strong}>
         {compactNumber(totals.totalTokens)}
-      </TableCell>
-      <TableCell>
+      </td>
+      <td>
         <ModelsCell totals={totals} />
-      </TableCell>
-      <TableCell className={styles.muted}>
+      </td>
+      <td className={styles.muted}>
         {totals.lastUsedMs === null
           ? t('gateway_usage.never')
           : formatDateTimeValue(totals.lastUsedMs, i18n.language)}
-      </TableCell>
+      </td>
     </>
   );
 }
@@ -72,14 +64,14 @@ function TotalsHeads() {
   const { t } = useTranslation();
   return (
     <>
-      <TableHead alignRight>{t('gateway_usage.col_requests')}</TableHead>
-      <TableHead alignRight>{t('gateway_usage.col_input')}</TableHead>
-      <TableHead alignRight>{t('gateway_usage.col_cached')}</TableHead>
-      <TableHead alignRight>{t('gateway_usage.col_cache_write')}</TableHead>
-      <TableHead alignRight>{t('gateway_usage.col_output')}</TableHead>
-      <TableHead alignRight>{t('gateway_usage.col_total')}</TableHead>
-      <TableHead>{t('gateway_usage.col_models')}</TableHead>
-      <TableHead>{t('gateway_usage.col_last_used')}</TableHead>
+      <th>{t('gateway_usage.col_requests')}</th>
+      <th>{t('gateway_usage.col_input')}</th>
+      <th>{t('gateway_usage.col_cached')}</th>
+      <th>{t('gateway_usage.col_cache_write')}</th>
+      <th>{t('gateway_usage.col_output')}</th>
+      <th>{t('gateway_usage.col_total')}</th>
+      <th>{t('gateway_usage.col_models')}</th>
+      <th>{t('gateway_usage.col_last_used')}</th>
     </>
   );
 }
@@ -96,24 +88,24 @@ function UsageTables({ data }: { data: GatewayUsage }) {
         {data.users.length === 0 ? (
           <EmptyState title={t('gateway_usage.empty')} />
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('gateway_usage.col_user')}</TableHead>
-                <TableHead>{t('gateway_usage.col_keys')}</TableHead>
+          <table>
+            <thead>
+              <tr>
+                <th>{t('gateway_usage.col_user')}</th>
+                <th>{t('gateway_usage.col_keys')}</th>
                 <TotalsHeads />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
+              </tr>
+            </thead>
+            <tbody>
               {data.users.map((row) => (
-                <TableRow key={row.user}>
-                  <TableCell className={styles.strong}>{row.user}</TableCell>
-                  <TableCell className={styles.mono}>{row.keys.join(', ')}</TableCell>
+                <tr key={row.user}>
+                  <td className={styles.strong}>{row.user}</td>
+                  <td className={styles.mono}>{row.keys.join(', ')}</td>
                   <TotalsCells totals={row} />
-                </TableRow>
+                </tr>
               ))}
-            </TableBody>
-          </Table>
+            </tbody>
+          </table>
         )}
       </section>
 
@@ -125,29 +117,29 @@ function UsageTables({ data }: { data: GatewayUsage }) {
         {data.keys.length === 0 ? (
           <EmptyState title={t('gateway_usage.empty')} />
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('gateway_usage.col_key')}</TableHead>
-                <TableHead>{t('gateway_usage.col_owner')}</TableHead>
+          <table>
+            <thead>
+              <tr>
+                <th>{t('gateway_usage.col_key')}</th>
+                <th>{t('gateway_usage.col_owner')}</th>
                 <TotalsHeads />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
+              </tr>
+            </thead>
+            <tbody>
               {data.keys.map((row) => (
-                <TableRow key={row.key}>
-                  <TableCell className={styles.mono}>
+                <tr key={row.key}>
+                  <td className={styles.mono}>
                     {row.key}
                     {!row.configured && (
                       <span className={styles.tag}>{t('gateway_usage.key_removed')}</span>
                     )}
-                  </TableCell>
-                  <TableCell>{row.owner ?? t('gateway_usage.owner_unknown')}</TableCell>
+                  </td>
+                  <td>{row.owner ?? t('gateway_usage.owner_unknown')}</td>
                   <TotalsCells totals={row} />
-                </TableRow>
+                </tr>
               ))}
-            </TableBody>
-          </Table>
+            </tbody>
+          </table>
         )}
       </section>
     </>
