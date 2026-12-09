@@ -29,6 +29,24 @@ Member portal: key `ai-gateway-key-member-portal` (label "member-portal (AI usag
 
 Quota (`/v1/_msk/quota`): Claude accounts are asked at most every 5 minutes, Codex every minute; a 429 backs that account off for 15 minutes. The last good figures per account are kept in `/opt/cliproxy/access-gate/quota-last.json` (survives restarts) and returned with `stale: true` and `usageAt` while the provider refuses.
 
+## History: quota over time and the serving account
+
+Configured by the `history` block in `/opt/cliproxy/access-gate/config.json` (logic in `usage-history.mjs`). Without the block both parts are off.
+
+```json
+"history": {
+  "quotaDir": "/opt/cliproxy/access-gate/quota-history",
+  "quotaIntervalMs": 600000,
+  "accountDir": "/opt/cliproxy/access-gate/accounts"
+}
+```
+
+- **Quota history (`quotaDir`):** every answer the gate gets from a provider's usage endpoint is appended to `quota-history/YYYY-MM-DD.jsonl` (UTC days): `ts`, `provider`, `accountId`, masked `account`, then `ok: true` with `windows` (`{ five_hour: { pct, resetsAt }, seven_day: … }`; Codex `primary`/`secondary` with `windowHours`) or `ok: false` with the `error` (e.g. `rate limited by provider`, `upstream 401`). The gate takes a reading by itself every `quotaIntervalMs` (default 10 min, minimum 1 min); the per-provider minimum intervals and the 15-minute 429 backoff still apply, so Claude is never asked more than every 5 minutes. Readings another instance publishes (`extraQuotaFiles`, the SDN gateway on 8318) are recorded once each, with `source`.
+- **Account ledger (`accountDir`):** CLIProxyAPI puts one record per upstream attempt on its usage queue, naming the auth file that served it. The gate drains `GET /v0/management/usage-queue` every 10 s (the queue keeps records ~60 s) into `accounts/YYYY-MM-DD.jsonl`: `ts`, `provider`, masked `account`, `accountId`, masked client `key`, `model`, `failed`, `latencyMs` and token counts. Retries appear as separate attempts; Responses-API websocket traffic, which the usage lines miss, is included. The queue only fills while `usage-statistics-enabled` is on, so the gate turns it on (checked every 5 min, logged).
+- **Account on the usage lines:** a `/v1` request served by this gateway waits up to 20 s for its queue record and is then logged with `account` and `accountId` (`null` if no record matched). Matching uses the client key, start and end time, and model; concurrent requests on the same key and model are paired by timing, so treat the per-line account as best effort and the ledger as the per-account total. Requests routed to another instance (`upstream`) keep that field instead. On stop (SIGTERM) waiting lines are written without an account.
+- **Reading it:** `GET /_bridge/quota-history?days=N` (console sign-in, up to 90 days) returns readings grouped per account. `/_bridge/usage` and `/v1/_msk/usage` add `accounts` (totals per serving account from the ledger) and, per person, `accounts` (request count per account).
+- Nothing deletes old day files; each is small (quota: ~1 KB per reading; ledger: ~400 B per attempt).
+
 Agent usage (`/v1/_msk/agent-usage?agent=sdn`, any valid gateway key): totals for agents that run outside the gateway. The agent appends one line per run (ts, provider, model, ok, ms, in, out, cacheRead, cacheWrite; never content) to `/var/lib/msk-agent-usage/<agent>.jsonl` (owner azureuser, group cliproxy, 2750) and may save `<agent>-plan.json` (its subscription usage). Allowed agents: config `agentUsageAgents` (default sdn).
 
 ## Keyless access for msk (Entra sign-in) and per-person usage
