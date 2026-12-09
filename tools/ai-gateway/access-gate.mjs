@@ -10,7 +10,8 @@
 //   /v1/_msk/usage                -> answered here (Entra token of a gateway admin; usage per person and key)
 //   /_bridge/usage                -> answered here (signed-in console users; usage per person and key)
 //   /v1/* with an Entra token     -> token verified, swapped for that person's own key (CONFIG.entra);
-//                                    held to their app's model account (CONFIG.appAccounts)
+//                                    held to their app's model account (CONFIG.appAccounts); an app
+//                                    with its own gateway instance gets its models there (upstream)
 //   /v1/*                         -> 8317 untouched (per-user API keys; Access bypassed)
 //   /_bridge/auth/whoami          -> answered here (signed-in email, for auto-login)
 //   /_bridge/cursor/*             -> 8319 (signed-in only; bridge key auth as before)
@@ -25,7 +26,9 @@ import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
-import { loadAppAccounts, planRequest } from './app-accounts.mjs';
+import { bodyModel, loadAppAccounts, planRequest, upstreamApp, upstreamFor } from './app-accounts.mjs';
+import { appSubjectAccess, loadAppSubjects } from './app-subjects.mjs';
+import { mergeExtraQuota } from './quota-extra.mjs';
 
 const CONFIG = JSON.parse(readFileSync(process.env.GATE_CONFIG ?? '/opt/cliproxy/access-gate/config.json', 'utf8'));
 const HOST = '127.0.0.1';
@@ -86,6 +89,7 @@ async function accessUser(req) {
 const ENTRA = CONFIG.entra ?? null; // { tenantId, audience, scope, allowedUsers: ["*"|upn...], userKeysFile, gatewayConfig }
 // Which model account each app may reach (app-accounts.mjs). No block = off.
 const APP_ACCOUNTS = loadAppAccounts(CONFIG.appAccounts);
+const APP_SUBJECTS = loadAppSubjects(CONFIG.appSubjects, APP_ACCOUNTS);
 let entraJwks = { at: 0, keys: new Map() };
 
 async function entraSigningKey(kid) {
@@ -158,9 +162,14 @@ async function applyEntra(req) {
   if (!looksLikeJwt(auth)) return true;
   const user = await entraUser(auth);
   if (!user) return false;
+  // Membership is independent of the model-routing mode and precedes key creation/upstream I/O.
+  if (!appSubjectAccess(APP_SUBJECTS, {
+    roles: user.roles, objectId: user.oid, headerValue: req.headers[APP_ACCOUNTS.header],
+  })) return false;
   const key = await userKey(user);
   if (fromXKey) req.headers['x-api-key'] = key;
   else req.headers.authorization = `Bearer ${key}`;
+  req.mskCredHeader = fromXKey ? 'x-api-key' : 'authorization';
   req.mskUser = user.upn;
   req.mskRoles = user.roles;
   return true;
@@ -287,6 +296,7 @@ function trackUsage(req, up, path) {
       cacheWriteTokens: lastInt(tail, ['cache_creation_input_tokens', 'cache_write_tokens']) ?? null,
       ms: Date.now() - started,
       ...appLog(req),
+      ...(req.mskUpstream ? { upstream: req.mskUpstream } : {}),
     };
     writeUsage(rec);
   });
@@ -294,14 +304,13 @@ function trackUsage(req, up, path) {
 
 /* ------------------------------------------------- app accounts (CONFIG.appAccounts) */
 
-const appPlan = (req, bodyText, websocket = false) =>
-  planRequest(APP_ACCOUNTS, {
-    entra: Boolean(req.mskUser),
-    roles: req.mskRoles ?? [],
-    headerValue: req.headers[APP_ACCOUNTS.header],
-    bodyText,
-    websocket,
-  });
+const appCaller = (req) => ({
+  entra: Boolean(req.mskUser),
+  roles: req.mskRoles ?? [],
+  headerValue: req.headers[APP_ACCOUNTS.header],
+});
+
+const appPlan = (req, bodyText, websocket = false) => planRequest(APP_ACCOUNTS, { ...appCaller(req), bodyText, websocket });
 
 /** The app-account fields for the usage record: the plan made in enforce mode, else (shadow) now. */
 function appLog(req) {
@@ -311,7 +320,7 @@ function appLog(req) {
 
 const MAX_ENFORCE_BODY = 64 * 1024 * 1024;
 
-/** Enforce mode, Entra caller: read the whole body so the model can be checked and rewritten. */
+/** Entra caller in enforce mode or of an upstream app: read the whole body to check, rewrite or route by model. */
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -324,6 +333,23 @@ function readBody(req) {
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+// The client key for an app's own gateway instance (appAccounts upstream), read when needed so a
+// rotated file is picked up without a restart. A missing or unusable key is not cached.
+const upstreamKeys = new Map(); // keyFile -> { at, key }
+let upstreamKeyWarnedAt = 0;
+
+function upstreamKey(file) {
+  const hit = upstreamKeys.get(file);
+  if (hit && Date.now() - hit.at < 60_000) return hit.key;
+  let key = '';
+  try { key = readFileSync(file, 'utf8').trim(); } catch {}
+  // One header-safe token only: http.request throws on a newline or non-Latin-1 character.
+  if (!/^[\x21-\x7e]+$/.test(key)) key = '';
+  if (key) upstreamKeys.set(file, { at: Date.now(), key });
+  else upstreamKeys.delete(file);
+  return key;
 }
 
 const emptyTotals = () => ({ requests: 0, errors: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0, models: {}, lastUsed: null });
@@ -506,8 +532,20 @@ async function quota(req, res) {
     return deny(res, 401, 'valid gateway API key required');
   }
   if (!quotaCache.body || Date.now() - quotaCache.at > 60_000) quotaCache = { at: Date.now(), body: await buildQuota() };
+  // SDN_QUOTA_V1: for listed viewers only, add accounts another gateway instance published
+  // (the YooMD Claude login lives on 8318 since 10-17). Any failure keeps this gate's own answer.
+  let body = quotaCache.body;
+  try {
+    const viewers = new Set((CONFIG.extraQuotaViewers ?? []).map((v) => String(v).toLowerCase()));
+    const owner = viewers.size ? keyOwner(auth.slice(7))?.toLowerCase() : null;
+    if (owner && viewers.has(owner)) {
+      const extras = [];
+      for (const p of CONFIG.extraQuotaFiles ?? []) { try { extras.push(JSON.parse(readFileSync(p, 'utf8'))); } catch {} }
+      if (extras.length) body = { ...body, accounts: mergeExtraQuota(body.accounts ?? [], extras, Date.now(), new Set(Object.keys(QUOTA_SOURCES))) };
+    }
+  } catch {}
   res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(quotaCache.body));
+  res.end(JSON.stringify(body));
 }
 
 // GET /v1/_msk/agent-usage?agent=sdn: what one agent used, for agents that run outside the gateway
@@ -617,12 +655,16 @@ const server = createServer(async (req, res) => {
   }
   const v1 = target.open && path.startsWith('/v1/');
   // Enforce mode holds Entra callers to their app's account: read the body, then rewrite or refuse.
+  // An app with its own gateway instance needs the body in any mode: its model picks the instance.
+  const routable = v1 && req.mskUser ? upstreamApp(APP_ACCOUNTS, appCaller(req)) : null;
   let body = null;
-  if (v1 && req.mskUser && APP_ACCOUNTS.mode === 'enforce') {
+  if (v1 && req.mskUser && (APP_ACCOUNTS.mode === 'enforce' || routable)) {
     req.mskStarted = Date.now();
     // A compressed body would hide the model from the check.
     if (!/^(identity)?$/i.test(String(req.headers['content-encoding'] ?? '').trim())) {
-      return deny(res, 415, 'compressed request bodies are not accepted while app accounts are enforced');
+      return deny(res, 415, APP_ACCOUNTS.mode === 'enforce'
+        ? 'compressed request bodies are not accepted while app accounts are enforced'
+        : `compressed request bodies are not accepted from the ${routable.name} app`);
     }
     let raw;
     try { raw = await readBody(req); } catch { return deny(res, 413, 'request body unreadable or too large'); }
@@ -638,18 +680,47 @@ const server = createServer(async (req, res) => {
     tapRequest(req);
   }
   const headers = forwardHeaders(req, target.inject);
+  let port = target.port;
+  const routed = routable && body && upstreamFor(APP_ACCOUNTS, { ...appCaller(req), model: bodyModel(body) });
+  if (routed) {
+    const key = upstreamKey(routed.keyFile);
+    // Never fall back to the shared gateway: that would put this app's people on another account.
+    if (!key) {
+      if (Date.now() - upstreamKeyWarnedAt > 60_000) {
+        upstreamKeyWarnedAt = Date.now();
+        console.error(`app ${routed.app}: upstream key file ${routed.keyFile} missing, empty or invalid (must hold one key); its requests get 503`);
+      }
+      return deny(res, 503, `${routed.app.toUpperCase()} gateway key unavailable`);
+    }
+    port = routed.port;
+    req.mskUpstream = routed.app;
+    // Only the forwarded copy: req.headers keeps the person's own key for the usage record.
+    if (req.mskCredHeader === 'x-api-key') {
+      headers['x-api-key'] = key;
+      delete headers.authorization;
+    } else {
+      headers.authorization = `Bearer ${key}`;
+      delete headers['x-api-key'];
+    }
+  }
   if (body) {
     delete headers['transfer-encoding'];
     headers['content-length'] = String(body.length);
   }
-  const upstream = httpRequest(
-    { host: HOST, port: target.port, method: req.method, path: req.url, headers },
-    (up) => {
-      if (v1) trackUsage(req, up, path);
-      res.writeHead(up.statusCode ?? 502, up.headers);
-      up.pipe(res);
-    }
-  );
+  let upstream;
+  try {
+    upstream = httpRequest(
+      { host: HOST, port, method: req.method, path: req.url, headers },
+      (up) => {
+        if (v1) trackUsage(req, up, path);
+        res.writeHead(up.statusCode ?? 502, up.headers);
+        up.pipe(res);
+      }
+    );
+  } catch {
+    // A header value http.request rejects throws here; uncaught, it would stop the whole gate.
+    return deny(res, 502, 'upstream unavailable');
+  }
   upstream.on('error', () => (res.headersSent ? res.destroy() : deny(res, 502, 'upstream unavailable')));
   if (body) upstream.end(body);
   else req.pipe(upstream);
