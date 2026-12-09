@@ -8,9 +8,11 @@
 //
 //   /v1/_msk/quota                -> answered here (gateway API key or Entra token; Ledger quota)
 //   /v1/_msk/usage                -> answered here (Entra token of a gateway admin; usage per person and key)
-//   /_bridge/usage                -> answered here (signed-in console users; usage per person and key)
+//   /_bridge/usage                -> answered here (signed-in console users; usage per person, key and account)
+//   /_bridge/quota-history        -> answered here (signed-in console users; past quota readings per account)
 //   /v1/* with an Entra token     -> token verified, swapped for that person's own key (CONFIG.entra);
-//                                    held to their app's model account (CONFIG.appAccounts)
+//                                    held to their app's model account (CONFIG.appAccounts); an app
+//                                    with its own gateway instance gets its models there (upstream)
 //   /v1/*                         -> 8317 untouched (per-user API keys; Access bypassed)
 //   /_bridge/auth/whoami          -> answered here (signed-in email, for auto-login)
 //   /_bridge/cursor/*             -> 8319 (signed-in only; bridge key auth as before)
@@ -25,7 +27,13 @@ import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
-import { loadAppAccounts, planRequest } from './app-accounts.mjs';
+import { bodyModel, loadAppAccounts, planRequest, upstreamApp, upstreamFor } from './app-accounts.mjs';
+import { appSubjectAccess, loadAppSubjects } from './app-subjects.mjs';
+import { mergeExtraQuota } from './quota-extra.mjs';
+import {
+  appendDaily, authIndexMap, createAccountMatcher, keyHash, ledgerLine, quotaHistoryLine, readDays,
+  readQuotaHistory, summarizeAccounts,
+} from './usage-history.mjs';
 
 const CONFIG = JSON.parse(readFileSync(process.env.GATE_CONFIG ?? '/opt/cliproxy/access-gate/config.json', 'utf8'));
 const HOST = '127.0.0.1';
@@ -86,6 +94,7 @@ async function accessUser(req) {
 const ENTRA = CONFIG.entra ?? null; // { tenantId, audience, scope, allowedUsers: ["*"|upn...], userKeysFile, gatewayConfig }
 // Which model account each app may reach (app-accounts.mjs). No block = off.
 const APP_ACCOUNTS = loadAppAccounts(CONFIG.appAccounts);
+const APP_SUBJECTS = loadAppSubjects(CONFIG.appSubjects, APP_ACCOUNTS);
 let entraJwks = { at: 0, keys: new Map() };
 
 async function entraSigningKey(kid) {
@@ -158,9 +167,14 @@ async function applyEntra(req) {
   if (!looksLikeJwt(auth)) return true;
   const user = await entraUser(auth);
   if (!user) return false;
+  // Membership is independent of the model-routing mode and precedes key creation/upstream I/O.
+  if (!appSubjectAccess(APP_SUBJECTS, {
+    roles: user.roles, objectId: user.oid, headerValue: req.headers[APP_ACCOUNTS.header],
+  })) return false;
   const key = await userKey(user);
   if (fromXKey) req.headers['x-api-key'] = key;
   else req.headers.authorization = `Bearer ${key}`;
+  req.mskCredHeader = fromXKey ? 'x-api-key' : 'authorization';
   req.mskUser = user.upn;
   req.mskRoles = user.roles;
   return true;
@@ -174,6 +188,17 @@ const USAGE_DIR = ENTRA?.usageDir ?? '/opt/cliproxy/access-gate/usage';
 const KEY_LABELS = new Map(Object.entries(CONFIG.keyLabels ?? {})); // optional: { "<api key>": "label" }
 
 const GATEWAY_CONFIG = ENTRA?.gatewayConfig ?? CONFIG.gatewayConfig ?? '/opt/cliproxy/config.yaml';
+
+// History beyond the usage lines (usage-history.mjs). No `history` block = off.
+//   quotaDir:        every quota reading (and refusal) per account, one line each
+//   quotaIntervalMs: how often the gate takes readings by itself (default 10 min; per-provider
+//                    minimum intervals and 429 backoff still apply)
+//   accountDir:      per-account token ledger drained from the gateway's usage queue; also adds
+//                    `account` to the usage lines
+const HISTORY = CONFIG.history ?? null;
+const QUOTA_HISTORY_DIR = HISTORY?.quotaDir ?? null;
+const ACCOUNT_DIR = HISTORY?.accountDir ?? null;
+const ACCOUNT_MATCHER = ACCOUNT_DIR ? createAccountMatcher({ holdMs: HISTORY.accountHoldMs ?? 20_000 }) : null;
 
 const requestKey = (req) => String(req.headers['x-api-key'] ?? req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
 
@@ -287,21 +312,32 @@ function trackUsage(req, up, path) {
       cacheWriteTokens: lastInt(tail, ['cache_creation_input_tokens', 'cache_write_tokens']) ?? null,
       ms: Date.now() - started,
       ...appLog(req),
+      ...(req.mskUpstream ? { upstream: req.mskUpstream } : {}),
     };
-    writeUsage(rec);
+    // Requests served by this gateway wait briefly for its usage record, which names the account.
+    // Another gateway instance (req.mskUpstream) keeps its own queue: written as before.
+    const kh = keyHash(requestKey(req));
+    if (ACCOUNT_MATCHER && !req.mskUpstream && kh) {
+      ACCOUNT_MATCHER.add({
+        keyHash: kh, startMs: started, endMs: Date.now(), model: rec.model,
+        write: (a) => writeUsage({ ...rec, account: a?.account ?? null, accountId: a?.accountId ?? null }),
+      });
+      scheduleDrain();
+    } else {
+      writeUsage(rec);
+    }
   });
 }
 
 /* ------------------------------------------------- app accounts (CONFIG.appAccounts) */
 
-const appPlan = (req, bodyText, websocket = false) =>
-  planRequest(APP_ACCOUNTS, {
-    entra: Boolean(req.mskUser),
-    roles: req.mskRoles ?? [],
-    headerValue: req.headers[APP_ACCOUNTS.header],
-    bodyText,
-    websocket,
-  });
+const appCaller = (req) => ({
+  entra: Boolean(req.mskUser),
+  roles: req.mskRoles ?? [],
+  headerValue: req.headers[APP_ACCOUNTS.header],
+});
+
+const appPlan = (req, bodyText, websocket = false) => planRequest(APP_ACCOUNTS, { ...appCaller(req), bodyText, websocket });
 
 /** The app-account fields for the usage record: the plan made in enforce mode, else (shadow) now. */
 function appLog(req) {
@@ -311,7 +347,7 @@ function appLog(req) {
 
 const MAX_ENFORCE_BODY = 64 * 1024 * 1024;
 
-/** Enforce mode, Entra caller: read the whole body so the model can be checked and rewritten. */
+/** Entra caller in enforce mode or of an upstream app: read the whole body to check, rewrite or route by model. */
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -324,6 +360,23 @@ function readBody(req) {
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+// The client key for an app's own gateway instance (appAccounts upstream), read when needed so a
+// rotated file is picked up without a restart. A missing or unusable key is not cached.
+const upstreamKeys = new Map(); // keyFile -> { at, key }
+let upstreamKeyWarnedAt = 0;
+
+function upstreamKey(file) {
+  const hit = upstreamKeys.get(file);
+  if (hit && Date.now() - hit.at < 60_000) return hit.key;
+  let key = '';
+  try { key = readFileSync(file, 'utf8').trim(); } catch {}
+  // One header-safe token only: http.request throws on a newline or non-Latin-1 character.
+  if (!/^[\x21-\x7e]+$/.test(key)) key = '';
+  if (key) upstreamKeys.set(file, { at: Date.now(), key });
+  else upstreamKeys.delete(file);
+  return key;
 }
 
 const emptyTotals = () => ({ requests: 0, errors: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0, models: {}, lastUsed: null });
@@ -344,7 +397,7 @@ function addRecord(t, r) {
  * reported only by their masked id; configured keys with no traffic are listed with zeros.
  * Records written before keys were logged get their key from the owner, where known.
  */
-export function summarizeUsage(days, { dir = USAGE_DIR, now = Date.now(), keys = configuredKeys(), userKeys = readUserKeys() } = {}) {
+export function summarizeUsage(days, { dir = USAGE_DIR, now = Date.now(), keys = configuredKeys(), userKeys = readUserKeys(), accountDir = ACCOUNT_DIR } = {}) {
   const users = {};
   const byKey = {};
   const keyEntry = (id, owner) => {
@@ -372,10 +425,15 @@ export function summarizeUsage(days, { dir = USAGE_DIR, now = Date.now(), keys =
       const u = (users[who] ??= { ...emptyTotals(), keys: [] });
       addRecord(u, r);
       if (!u.keys.includes(id)) u.keys.push(id);
+      if (r.account !== undefined) {
+        const acct = r.account ?? (r.upstream ? `${r.upstream} gateway` : 'unmatched');
+        (u.accounts ??= {})[acct] = (u.accounts[acct] ?? 0) + 1;
+      }
       addRecord(keyEntry(id, who.startsWith('key:') ? null : who), r);
     }
   }
-  return { days, generatedAt: new Date(now).toISOString(), users, keys: byKey };
+  const accounts = accountDir ? summarizeAccounts(readDays(accountDir, days, now)) : undefined;
+  return { days, generatedAt: new Date(now).toISOString(), users, keys: byKey, ...(accounts ? { accounts } : {}) };
 }
 
 const parseDays = (req) => Math.min(Math.max(Number(new URL(req.url, 'http://x').searchParams.get('days')) || 7, 1), 90);
@@ -392,6 +450,13 @@ async function usageReport(req, res) {
 function consoleUsageReport(req, res) {
   res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(summarizeUsage(parseDays(req))));
+}
+
+/** GET /_bridge/quota-history?days=7: past quota readings per account (console sign-in). */
+function consoleQuotaHistory(req, res) {
+  if (!QUOTA_HISTORY_DIR) return deny(res, 404, 'quota history is not enabled');
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(readQuotaHistory(QUOTA_HISTORY_DIR, parseDays(req))));
 }
 
 /* ------------------------------------------------------------ routing */
@@ -473,21 +538,58 @@ async function accountQuota(f, src, mgmt, now) {
           ? Object.fromEntries(Object.entries(body ?? {}).filter(([, v]) => v && typeof v === 'object' && 'utilization' in v))
           : { plan_type: body?.plan_type, rate_limit: body?.rate_limit, credits: body?.credits };
       quotaState[id] = { usage, at: new Date(now).toISOString(), nextAt: now + src.minIntervalMs };
+      recordQuota(f, { usage });
       return Object.assign(entry, { usage, usageAt: quotaState[id].at });
     }
     error = status === 429 ? 'rate limited by provider' : `upstream ${status}`;
+    recordQuota(f, { error });
     quotaState[id] = { ...(last ?? {}), error, nextAt: now + (status === 429 ? RATE_LIMIT_BACKOFF_MS : src.minIntervalMs) };
   } catch (e) {
     error = String(e.message ?? e).slice(0, 200);
     quotaState[id] = { ...(last ?? {}), error, nextAt: now + src.minIntervalMs };
+    recordQuota(f, { error });
   }
   return useLast(error);
 }
+
+/** One quota-history line for a provider answer (QUOTA_HISTORY_DIR only). */
+function recordQuota(f, { usage, error }) {
+  if (!QUOTA_HISTORY_DIR) return;
+  const ts = new Date().toISOString();
+  appendDaily(QUOTA_HISTORY_DIR, quotaHistoryLine({ ts, provider: f.type, email: f.email, account: f.label ?? f.auth_index, usage, error }));
+}
+
+// Readings another gateway instance published (CONFIG.extraQuotaFiles, e.g. SDN on 8318): each new
+// reading is recorded once, keyed by account and its usageAt.
+const extraRecorded = new Map(); // accountId -> usageAt
+function recordExtraQuota() {
+  if (!QUOTA_HISTORY_DIR) return;
+  for (const p of CONFIG.extraQuotaFiles ?? []) {
+    let extra;
+    try { extra = JSON.parse(readFileSync(p, 'utf8')); } catch { continue; }
+    for (const a of Array.isArray(extra?.accounts) ? extra.accounts : []) {
+      if (!a?.accountId || !a.usage || !a.usageAt || !QUOTA_SOURCES[a.provider]) continue;
+      if (extraRecorded.get(a.accountId) === a.usageAt) continue;
+      // After a restart, readings already in today's file are not written again.
+      if (!extraRecorded.has(a.accountId) && extraSeenToday(a)) { extraRecorded.set(a.accountId, a.usageAt); continue; }
+      extraRecorded.set(a.accountId, a.usageAt);
+      const line = quotaHistoryLine({ ts: a.usageAt, provider: a.provider, account: a.account, usage: a.usage, source: typeof extra.source === 'string' ? extra.source.slice(0, 32) : 'extra' });
+      appendDaily(QUOTA_HISTORY_DIR, { ...line, accountId: a.accountId });
+    }
+  }
+}
+
+function extraSeenToday(a) {
+  return readDays(QUOTA_HISTORY_DIR, 1).some((r) => r.accountId === a.accountId && r.ts === a.usageAt);
+}
+
+let authFiles = { at: 0, map: new Map() }; // auth_index -> account, for the account ledger
 
 async function buildQuota() {
   const mgmt = `Bearer ${MGMT_KEY}`;
   const now = Date.now();
   const files = JSON.parse((await local('GET', '/v0/management/auth-files', mgmt)).text).files ?? [];
+  authFiles = { at: now, map: authIndexMap(files) };
   const accounts = [];
   for (const f of files) {
     const src = QUOTA_SOURCES[f.type];
@@ -498,6 +600,15 @@ async function buildQuota() {
   return { observedAt: new Date(now).toISOString(), accounts };
 }
 
+// One build at a time: the history timer and /v1/_msk/quota share it (and its provider calls).
+let quotaBuild = null;
+function refreshQuota() {
+  quotaBuild ??= buildQuota()
+    .then((body) => { quotaCache = { at: Date.now(), body }; return body; })
+    .finally(() => { quotaBuild = null; });
+  return quotaBuild;
+}
+
 let quotaCache = { at: 0, body: null };
 async function quota(req, res) {
   const auth = req.headers.authorization ?? '';
@@ -505,9 +616,21 @@ async function quota(req, res) {
   if (!/^Bearer \S{8,}$/.test(auth) || (await local('GET', '/v1/models', auth).catch(() => ({ status: 0 }))).status !== 200) {
     return deny(res, 401, 'valid gateway API key required');
   }
-  if (!quotaCache.body || Date.now() - quotaCache.at > 60_000) quotaCache = { at: Date.now(), body: await buildQuota() };
+  if (!quotaCache.body || Date.now() - quotaCache.at > 60_000) await refreshQuota();
+  // SDN_QUOTA_V1: for listed viewers only, add accounts another gateway instance published
+  // (the YooMD Claude login lives on 8318 since 10-17). Any failure keeps this gate's own answer.
+  let body = quotaCache.body;
+  try {
+    const viewers = new Set((CONFIG.extraQuotaViewers ?? []).map((v) => String(v).toLowerCase()));
+    const owner = viewers.size ? keyOwner(auth.slice(7))?.toLowerCase() : null;
+    if (owner && viewers.has(owner)) {
+      const extras = [];
+      for (const p of CONFIG.extraQuotaFiles ?? []) { try { extras.push(JSON.parse(readFileSync(p, 'utf8'))); } catch {} }
+      if (extras.length) body = { ...body, accounts: mergeExtraQuota(body.accounts ?? [], extras, Date.now(), new Set(Object.keys(QUOTA_SOURCES))) };
+    }
+  } catch {}
   res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(quotaCache.body));
+  res.end(JSON.stringify(body));
 }
 
 // GET /v1/_msk/agent-usage?agent=sdn: what one agent used, for agents that run outside the gateway
@@ -559,6 +682,77 @@ async function agentUsage(req, res) {
   res.end(JSON.stringify(body));
 }
 
+/* ------------------------------------------------- history timers (CONFIG.history) */
+
+let statsCheckedAt = 0;
+/** The account ledger needs the gateway's usage queue, which only fills with usage statistics on. */
+async function ensureUsageStatistics() {
+  if (Date.now() - statsCheckedAt < 5 * 60_000) return;
+  statsCheckedAt = Date.now();
+  const mgmt = `Bearer ${MGMT_KEY}`;
+  const got = await local('GET', '/v0/management/usage-statistics-enabled', mgmt);
+  if (got.status !== 200 || JSON.parse(got.text)['usage-statistics-enabled'] === true) return;
+  const put = await local('PUT', '/v0/management/usage-statistics-enabled', mgmt, { value: true });
+  console.log(`history: gateway usage statistics were off; turned on for the account ledger (${put.status})`);
+}
+
+const QUEUE_BATCH = 500;
+async function drainUsageQueue() {
+  await ensureUsageStatistics().catch(() => {});
+  const mgmt = `Bearer ${MGMT_KEY}`;
+  if (Date.now() - authFiles.at > 5 * 60_000) {
+    try {
+      const files = JSON.parse((await local('GET', '/v0/management/auth-files', mgmt)).text).files ?? [];
+      authFiles = { at: Date.now(), map: authIndexMap(files) };
+    } catch {}
+  }
+  // The queue keeps records ~60 s (redis-usage-queue-retention-seconds); drained far more often.
+  for (let i = 0; i < 20; i++) {
+    const r = await local('GET', `/v0/management/usage-queue?count=${QUEUE_BATCH}`, mgmt);
+    if (r.status !== 200) return;
+    const items = JSON.parse(r.text);
+    if (!Array.isArray(items) || !items.length) return;
+    const records = items
+      .map((x) => { if (typeof x !== 'string') return x; try { return JSON.parse(x); } catch { return null; } })
+      .filter((x) => x && typeof x === 'object');
+    for (const q of records) appendDaily(ACCOUNT_DIR, ledgerLine(q, { auths: authFiles.map, maskKey }));
+    ACCOUNT_MATCHER.offer(records, authFiles.map);
+    if (items.length < QUEUE_BATCH) return;
+  }
+}
+
+let draining = null;
+let drainTimer = null;
+function drainOnce() {
+  draining ??= drainUsageQueue()
+    .catch((e) => console.error(`history: usage queue drain failed: ${e.message}`))
+    .finally(() => { draining = null; });
+  return draining;
+}
+/** Soon after a request ends: its record is usually on the queue within a second. */
+function scheduleDrain() {
+  if (drainTimer) return;
+  drainTimer = setTimeout(() => { drainTimer = null; drainOnce(); }, 1500);
+}
+
+if (ACCOUNT_DIR) setInterval(drainOnce, HISTORY.drainIntervalMs ?? 10_000);
+if (QUOTA_HISTORY_DIR) {
+  const takeReadings = () => {
+    refreshQuota().catch((e) => console.error(`history: quota reading failed: ${e.message}`));
+    try { recordExtraQuota(); } catch {}
+  };
+  setTimeout(takeReadings, 30_000);
+  setInterval(takeReadings, Math.max(HISTORY.quotaIntervalMs ?? 10 * 60_000, 60_000));
+}
+
+// systemd stops the gate with SIGTERM: write the usage lines still waiting for their account.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    ACCOUNT_MATCHER?.flush();
+    process.exit(0);
+  });
+}
+
 function route(path) {
   if (path === '/v1/_msk/quota') return { local: 'quota', open: true };
   if (path === '/v1/_msk/agent-usage') return { local: 'agent-usage', open: true };
@@ -566,6 +760,7 @@ function route(path) {
   if (path === '/v1' || path.startsWith('/v1/')) return { port: UPSTREAM.gateway, open: true };
   if (path === '/_bridge/auth/whoami') return { local: 'whoami' };
   if (path === '/_bridge/usage') return { local: 'console-usage' };
+  if (path === '/_bridge/quota-history') return { local: 'quota-history' };
   if (path.startsWith('/_bridge/cursor/')) return { port: UPSTREAM.cursor };
   if (path.startsWith('/_bridge/foundry/')) return { port: UPSTREAM.foundry, inject: true };
   if (/^\/v\d+\/management(\/|$)/.test(path)) return { port: UPSTREAM.gateway, inject: true };
@@ -611,18 +806,26 @@ const server = createServer(async (req, res) => {
     if (req.method !== 'GET') return deny(res, 405, 'GET only');
     try { return consoleUsageReport(req, res); } catch { return deny(res, 502, 'usage unavailable'); }
   }
+  if (target.local === 'quota-history') {
+    if (req.method !== 'GET') return deny(res, 405, 'GET only');
+    try { return consoleQuotaHistory(req, res); } catch { return deny(res, 502, 'quota history unavailable'); }
+  }
   if (target.local === 'whoami') {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({ gateway: true, email: user }));
   }
   const v1 = target.open && path.startsWith('/v1/');
   // Enforce mode holds Entra callers to their app's account: read the body, then rewrite or refuse.
+  // An app with its own gateway instance needs the body in any mode: its model picks the instance.
+  const routable = v1 && req.mskUser ? upstreamApp(APP_ACCOUNTS, appCaller(req)) : null;
   let body = null;
-  if (v1 && req.mskUser && APP_ACCOUNTS.mode === 'enforce') {
+  if (v1 && req.mskUser && (APP_ACCOUNTS.mode === 'enforce' || routable)) {
     req.mskStarted = Date.now();
     // A compressed body would hide the model from the check.
     if (!/^(identity)?$/i.test(String(req.headers['content-encoding'] ?? '').trim())) {
-      return deny(res, 415, 'compressed request bodies are not accepted while app accounts are enforced');
+      return deny(res, 415, APP_ACCOUNTS.mode === 'enforce'
+        ? 'compressed request bodies are not accepted while app accounts are enforced'
+        : `compressed request bodies are not accepted from the ${routable.name} app`);
     }
     let raw;
     try { raw = await readBody(req); } catch { return deny(res, 413, 'request body unreadable or too large'); }
@@ -638,18 +841,47 @@ const server = createServer(async (req, res) => {
     tapRequest(req);
   }
   const headers = forwardHeaders(req, target.inject);
+  let port = target.port;
+  const routed = routable && body && upstreamFor(APP_ACCOUNTS, { ...appCaller(req), model: bodyModel(body) });
+  if (routed) {
+    const key = upstreamKey(routed.keyFile);
+    // Never fall back to the shared gateway: that would put this app's people on another account.
+    if (!key) {
+      if (Date.now() - upstreamKeyWarnedAt > 60_000) {
+        upstreamKeyWarnedAt = Date.now();
+        console.error(`app ${routed.app}: upstream key file ${routed.keyFile} missing, empty or invalid (must hold one key); its requests get 503`);
+      }
+      return deny(res, 503, `${routed.app.toUpperCase()} gateway key unavailable`);
+    }
+    port = routed.port;
+    req.mskUpstream = routed.app;
+    // Only the forwarded copy: req.headers keeps the person's own key for the usage record.
+    if (req.mskCredHeader === 'x-api-key') {
+      headers['x-api-key'] = key;
+      delete headers.authorization;
+    } else {
+      headers.authorization = `Bearer ${key}`;
+      delete headers['x-api-key'];
+    }
+  }
   if (body) {
     delete headers['transfer-encoding'];
     headers['content-length'] = String(body.length);
   }
-  const upstream = httpRequest(
-    { host: HOST, port: target.port, method: req.method, path: req.url, headers },
-    (up) => {
-      if (v1) trackUsage(req, up, path);
-      res.writeHead(up.statusCode ?? 502, up.headers);
-      up.pipe(res);
-    }
-  );
+  let upstream;
+  try {
+    upstream = httpRequest(
+      { host: HOST, port, method: req.method, path: req.url, headers },
+      (up) => {
+        if (v1) trackUsage(req, up, path);
+        res.writeHead(up.statusCode ?? 502, up.headers);
+        up.pipe(res);
+      }
+    );
+  } catch {
+    // A header value http.request rejects throws here; uncaught, it would stop the whole gate.
+    return deny(res, 502, 'upstream unavailable');
+  }
   upstream.on('error', () => (res.headersSent ? res.destroy() : deny(res, 502, 'upstream unavailable')));
   if (body) upstream.end(body);
   else req.pipe(upstream);
@@ -681,4 +913,4 @@ server.on('upgrade', async (req, socket, head) => {
 });
 
 server.requestTimeout = 0; // long streams are fine; upstreams enforce their own limits
-server.listen(PORT, HOST, () => console.log(`access-gate listening on http://${HOST}:${PORT} (app accounts: ${APP_ACCOUNTS.mode})`));
+server.listen(PORT, HOST, () => console.log(`access-gate listening on http://${HOST}:${PORT} (app accounts: ${APP_ACCOUNTS.mode}; history: quota ${QUOTA_HISTORY_DIR ? 'on' : 'off'}, accounts ${ACCOUNT_DIR ? 'on' : 'off'})`));

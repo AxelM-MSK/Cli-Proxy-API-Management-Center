@@ -15,9 +15,15 @@
 // `passthrough`: model ids left to the gateway's own routing (e.g. GPT models on the Codex account).
 // `websocket`: the app may open /v1 WebSocket sessions (the Responses API websocket), whose model
 // the gate cannot see or rewrite; default false.
+// `upstream`: the app's own gateway instance, for models only it serves:
+//   { "port": 8318, "keyFile": "/path/to/client.key", "models": ["claude-*", "yoo/claude-*"] }
+// `models` defaults to the app's rewrite patterns, bare and under each of its prefixes. Its /v1 HTTP
+// requests for those models go there with the key from `keyFile`; everything else stays on the
+// shared gateway. WebSocket sessions are not routed.
 //
 // No block means mode "off": deploying the code alone changes nothing. Pure logic only; the gate
-// (access-gate.mjs) reads the body, logs the decision, and in enforce mode rewrites or refuses.
+// (access-gate.mjs) reads the body, logs the decision, in enforce mode rewrites or refuses, and in
+// shadow or enforce mode sends an `upstream` app's matching requests to its instance.
 
 export const MODES = ['off', 'shadow', 'enforce'];
 
@@ -25,6 +31,22 @@ const globRe = (pattern) =>
   new RegExp(`^${String(pattern).split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i');
 
 const matchesAny = (patterns, model) => patterns.some((re) => re.test(model));
+
+/** An app's `upstream` block, validated; null when the app has none. */
+function loadUpstream(name, a, rewriteDefault) {
+  const u = a.upstream;
+  if (u == null) return null;
+  const where = `appAccounts.apps.${name}.upstream`;
+  if (typeof u !== 'object' || Array.isArray(u)) throw new Error(`${where} must be an object`);
+  if (!Number.isInteger(u.port) || u.port < 1 || u.port > 65535) throw new Error(`${where}.port must be an integer from 1 to 65535`);
+  if (typeof u.keyFile !== 'string' || !u.keyFile.trim()) throw new Error(`${where}.keyFile must be a file path`);
+  const rewrite = (Array.isArray(a.rewriteModels) ? a.rewriteModels : rewriteDefault).map(String);
+  const models = u.models ?? [...rewrite, ...a.prefixes.flatMap((p) => rewrite.map((m) => `${p.toLowerCase()}/${m}`))];
+  if (!Array.isArray(models) || !models.length || models.some((m) => typeof m !== 'string' || !m)) {
+    throw new Error(`${where}.models must be a non-empty list of model patterns`);
+  }
+  return { port: u.port, keyFile: u.keyFile, models: models.map(globRe) };
+}
 
 /** Normalize and validate the `appAccounts` block. Throws on a malformed block. */
 export function loadAppAccounts(raw) {
@@ -48,6 +70,7 @@ export function loadAppAccounts(raw) {
       rewrite: (Array.isArray(a.rewriteModels) ? a.rewriteModels : rewriteDefault).map(globRe),
       passthrough: (Array.isArray(a.passthrough) ? a.passthrough : []).map(globRe),
       websocket: a.websocket === true,
+      upstream: loadUpstream(name, a, rewriteDefault),
     };
     for (const p of apps[name.toLowerCase()].prefixes) prefixes.add(p);
   }
@@ -71,6 +94,28 @@ export function resolveApp(cfg, roles, headerValue) {
   if (held.length === 1) return { app: held[0] };
   if (!held.length) return { error: 'you hold no app role for the gateway; ask an admin to assign you an app' };
   return { error: `you hold more than one app role (${held.map((a) => a.name).join(', ')}); send the ${cfg.header} header naming the app` };
+}
+
+/** The Entra caller's app when it has its own gateway instance (`upstream`), else null. */
+export function upstreamApp(cfg, { entra, roles, headerValue }) {
+  if (!entra || cfg.mode === 'off') return null;
+  const r = resolveApp(cfg, roles, headerValue);
+  return !r.error && r.app.upstream ? r.app : null;
+}
+
+/**
+ * Where an Entra caller's /v1 HTTP request goes when its app has its own gateway instance:
+ * { app, port, keyFile } if `model` (after any enforce rewrite) is one the instance serves, else
+ * null (the shared gateway). A model held to another app's account never matches.
+ */
+export function upstreamFor(cfg, { entra, roles, headerValue, model }) {
+  const app = upstreamApp(cfg, { entra, roles, headerValue });
+  if (!app || typeof model !== 'string') return null;
+  const slash = model.indexOf('/');
+  const prefix = slash > 0 ? model.slice(0, slash).toLowerCase() : null;
+  if (prefix && cfg.prefixes.has(prefix) && !app.prefixes.includes(prefix)) return null;
+  if (!matchesAny(app.upstream.models, model)) return null;
+  return { app: app.name, port: app.upstream.port, keyFile: app.upstream.keyFile };
 }
 
 /**
