@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { Navigate, useRoutes, type Location } from 'react-router-dom';
 import { DashboardPage } from '@/features/dashboard/DashboardPage';
 import { ProvidersWorkbenchPage } from '@/features/providers/ProvidersWorkbenchPage';
@@ -7,9 +8,10 @@ import { AuthFilesOAuthModelAliasEditPage } from '@/pages/AuthFilesOAuthModelAli
 import { OAuthPage } from '@/features/oauth/OAuthPage';
 import { QuotaPage } from '@/features/quota/QuotaPage';
 import { GatewayUsagePage } from '@/features/usage/GatewayUsagePage';
+import { RoutingPage } from '@/features/routing/RoutingPage';
 import { PluginResourcePage } from '@/features/plugins/PluginResourcePage';
 import { PluginsPage } from '@/features/plugins/PluginsPage';
-import { PluginStorePage } from '@/features/plugins/PluginStorePage';
+import { PLUGINS_STORE_PATH } from '@/features/plugins/pluginsView';
 import { ConfigPage } from '@/features/config/ConfigPage';
 import { LogsPage } from '@/features/logs/LogsPage';
 import { SystemPage } from '@/pages/SystemPage';
@@ -28,13 +30,15 @@ const createMainRoutes = (supportsPlugin: boolean) => [
   { path: '/auth-files/oauth-excluded', element: <AuthFilesOAuthExcludedEditPage /> },
   { path: '/auth-files/oauth-model-alias', element: <AuthFilesOAuthModelAliasEditPage /> },
   { path: '/oauth', element: <OAuthPage /> },
+  { path: '/routing', element: <RoutingPage /> },
   { path: '/quota', element: <QuotaPage /> },
   { path: '/usage', element: <GatewayUsagePage /> },
   ...(supportsPlugin
     ? [
         { path: '/plugin-pages/:pluginId/:menuIndex', element: <PluginResourcePage /> },
         { path: '/plugins', element: <PluginsPage /> },
-        { path: '/plugin-store', element: <PluginStorePage /> },
+        // The store is now the Store view of the plugins page; keep old links working.
+        { path: '/plugin-store', element: <Navigate to={PLUGINS_STORE_PATH} replace /> },
         { path: '/plugins/*', element: <Navigate to="/plugins" replace /> },
       ]
     : [
@@ -48,7 +52,8 @@ const createMainRoutes = (supportsPlugin: boolean) => [
   { path: '*', element: <Navigate to="/" replace /> },
 ];
 
-export function MainRoutes({ location }: { location?: Location }) {
+export const MainRoutes = memo(function MainRoutes({ location }: { location?: Location }) {
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
-  return useRoutes(createMainRoutes(supportsPlugin), location);
-}
+  const routes = useMemo(() => createMainRoutes(supportsPlugin), [supportsPlugin]);
+  return useRoutes(routes, location);
+});
