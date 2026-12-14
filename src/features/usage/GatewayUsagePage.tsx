@@ -1,17 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ComponentProps } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconRefreshCw } from '@/components/ui/icons';
 import { Select } from '@/components/ui/Select';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/Table';
+
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { formatDateTimeValue } from '@/utils/format';
 import { compactNumber } from '@/features/quota/foundryUsage';
@@ -24,6 +17,21 @@ import { useGatewayUsage } from './useGatewayUsage';
 import styles from './GatewayUsagePage.module.scss';
 
 const DEFAULT_DAYS = 7;
+
+// The upstream workbench no longer exposes a shared table primitive. Keep the
+// usage view's accessible table semantics locally rather than reviving the removed component.
+function Table({ children }: ComponentProps<'table'>) {
+  return <div className={styles.tableWrap}><table className={styles.table}>{children}</table></div>;
+}
+function TableHeader({ children }: ComponentProps<'thead'>) { return <thead>{children}</thead>; }
+function TableBody({ children }: ComponentProps<'tbody'>) { return <tbody>{children}</tbody>; }
+function TableRow({ children, ...props }: ComponentProps<'tr'>) { return <tr {...props}>{children}</tr>; }
+function TableCell({ alignRight, className, children, ...props }: ComponentProps<'td'> & { alignRight?: boolean }) {
+  return <td className={`${alignRight ? styles.alignRight : ''} ${className ?? ''}`} {...props}>{children}</td>;
+}
+function TableHead({ alignRight, className, children, ...props }: ComponentProps<'th'> & { alignRight?: boolean }) {
+  return <th className={`${alignRight ? styles.alignRight : ''} ${className ?? ''}`} {...props}>{children}</th>;
+}
 
 function ModelsCell({ totals }: { totals: UsageTotals }) {
   const top = totals.models.slice(0, 3);
