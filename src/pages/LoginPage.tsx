@@ -8,7 +8,7 @@ import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { IconEye, IconEyeOff } from '@/components/ui/icons';
 import { useAuthStore, useLanguageStore, useNotificationStore } from '@/stores';
 import { detectApiBaseFromLocation, normalizeApiBase } from '@/utils/connection';
-import { detectGatewaySso, GATEWAY_SSO_KEY } from '@/utils/gatewaySso';
+import { checkGatewaySso, GATEWAY_SSO_KEY, reloadThroughAccess } from '@/utils/gatewaySso';
 import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '@/utils/constants';
 import { isSupportedLanguage } from '@/utils/language';
 import { INLINE_LOGO_JPEG } from '@/assets/logoInline';
@@ -129,10 +129,17 @@ export function LoginPage() {
 
   useEffect(() => {
     const init = async () => {
+      let reloading = false;
       try {
         let autoLoggedIn = await restoreSession();
         // Behind an access-gated gateway the Microsoft sign-in is the login.
-        if (!autoLoggedIn && (await detectGatewaySso(detectedBase))) {
+        const sso = autoLoggedIn ? null : await checkGatewaySso(detectedBase);
+        // An expired sign-in: reload through Access instead of offering the key form.
+        if (sso?.kind === 'signed-out' && reloadThroughAccess()) {
+          reloading = true;
+          return;
+        }
+        if (sso?.kind === 'signed-in') {
           try {
             await login({
               apiBase: detectedBase,
@@ -158,7 +165,8 @@ export function LoginPage() {
         }
       } finally {
         // 自动登录成功时 showSplash 仍由 autoLoginSuccess 维持，可无条件结束 loading
-        setAutoLoading(false);
+        // While reloading through Access, keep the splash up instead of flashing the form.
+        if (!reloading) setAutoLoading(false);
       }
     };
 
