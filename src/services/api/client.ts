@@ -13,7 +13,8 @@ import {
   REQUEST_TIMEOUT_MS,
   VERSION_HEADER_KEYS,
 } from '@/utils/constants';
-import { computeApiUrl } from '@/utils/connection';
+import { computeApiUrl, normalizeApiBase } from '@/utils/connection';
+import { GATEWAY_SSO_KEY, reloadIfAccessExpired } from '@/utils/gatewaySso';
 import { parseApiErrorResponse } from './apiError';
 
 class ApiClient {
@@ -177,6 +178,17 @@ class ApiClient {
       // 401 未授权 - 触发登出事件
       if (error.response?.status === 401) {
         window.dispatchEvent(new Event('unauthorized'));
+      }
+
+      // Behind the gateway an expired Microsoft sign-in arrives as a cross-origin redirect,
+      // which the browser reports as a failure with no response.
+      if (
+        !error.response &&
+        error.code !== 'ERR_CANCELED' &&
+        this.managementKey === GATEWAY_SSO_KEY &&
+        typeof window !== 'undefined'
+      ) {
+        void reloadIfAccessExpired(normalizeApiBase(this.apiBase));
       }
 
       return apiError;
