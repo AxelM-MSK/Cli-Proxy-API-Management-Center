@@ -1,10 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Card } from '@/components/ui/Card';
+import { Link } from 'react-router-dom';
+import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
-import { IconGithub, IconBookOpen, IconExternalLink, IconCode } from '@/components/ui/icons';
+import { InfoTip, Tooltip } from '@/components/ui/Tooltip';
+import {
+  IconCheck,
+  IconCopy,
+  IconLock,
+  IconModelCluster,
+  IconSearch,
+  IconTrash2,
+  IconGithub,
+  IconBookOpen,
+  IconExternalLink,
+  IconCode,
+  IconDownload,
+  IconRefreshCw,
+  IconSlidersHorizontal,
+} from '@/components/ui/icons';
 import {
   useAuthStore,
   useConfigStore,
@@ -12,15 +28,18 @@ import {
   useModelsStore,
   useThemeStore,
 } from '@/stores';
-import { configApi, versionApi } from '@/services/api';
-import { useApiKeysForModels } from '@/hooks/useApiKeysForModels';
+import { apiClient, configApi, modelsApi, versionApi } from '@/services/api';
+import { useApiKeyForModels } from '@/hooks/useApiKeysForModels';
+import { useRevealGroup } from '@/hooks/motion';
 import { formatDateTimeValue } from '@/utils/format';
+import { compareVersions } from '@/utils/compareVersions';
 import { classifyModels } from '@/utils/models';
 import { STORAGE_KEY_AUTH } from '@/utils/constants';
-import { INLINE_LOGO_JPEG } from '@/assets/logoInline';
+import { copyToClipboard } from '@/utils/clipboard';
 import iconGemini from '@/assets/icons/gemini.svg';
 import iconClaude from '@/assets/icons/claude.svg';
 import iconMeta from '@/assets/icons/meta.svg';
+import iconCopilot from '@/assets/icons/copilot.svg';
 import iconDevinLight from '@/assets/icons/devin.svg';
 import iconDevinDark from '@/assets/icons/devin-dark.svg';
 import iconOpenaiLight from '@/assets/icons/openai-light.svg';
@@ -33,6 +52,9 @@ import iconGrok from '@/assets/icons/grok.svg';
 import iconGrokDark from '@/assets/icons/grok-dark.svg';
 import iconDeepseek from '@/assets/icons/deepseek.svg';
 import iconMinimax from '@/assets/icons/minimax.svg';
+import iconXiaomi from '@/assets/icons/xiaomi.svg';
+import iconStepfun from '@/assets/icons/stepfun.svg';
+import iconStepfunDark from '@/assets/icons/stepfun-dark.svg';
 import styles from './SystemPage.module.scss';
 
 const MODEL_CATEGORY_ICONS: Record<string, string | { light: string; dark: string }> = {
@@ -40,6 +62,7 @@ const MODEL_CATEGORY_ICONS: Record<string, string | { light: string; dark: strin
   gpt: { light: iconOpenaiLight, dark: iconOpenaiDark },
   claude: iconClaude,
   meta: iconMeta,
+  copilot: iconCopilot,
   gemini: iconGemini,
   qwen: iconQwen,
   kimi: { light: iconKimiDark, dark: iconKimiLight },
@@ -47,53 +70,95 @@ const MODEL_CATEGORY_ICONS: Record<string, string | { light: string; dark: strin
   grok: { light: iconGrok, dark: iconGrokDark },
   deepseek: iconDeepseek,
   minimax: iconMinimax,
+  xiaomi: iconXiaomi,
+  stepfun: { light: iconStepfun, dark: iconStepfunDark },
 };
 
-const parseVersionSegments = (version?: string | null) => {
-  if (!version) return null;
-  const cleaned = version.trim().replace(/^v/i, '');
-  if (!cleaned) return null;
-  const parts = cleaned
-    .split(/[^0-9]+/)
-    .filter(Boolean)
-    .map((segment) => Number.parseInt(segment, 10))
-    .filter(Number.isFinite);
-  return parts.length ? parts : null;
-};
+const resources = [
+  {
+    href: 'https://github.com/router-for-me/CLIProxyAPI',
+    Icon: IconGithub,
+    label: 'system_info.link_main_repo',
+  },
+  {
+    href: 'https://github.com/router-for-me/Cli-Proxy-API-Management-Center',
+    Icon: IconCode,
+    label: 'system_info.link_webui_repo',
+  },
+  { href: 'https://help.router-for.me/', Icon: IconBookOpen, label: 'system_info.link_docs' },
+] as const;
 
-const compareVersions = (latest?: string | null, current?: string | null) => {
-  const latestParts = parseVersionSegments(latest);
-  const currentParts = parseVersionSegments(current);
-  if (!latestParts || !currentParts) return null;
-  const length = Math.max(latestParts.length, currentParts.length);
-  for (let i = 0; i < length; i++) {
-    const l = latestParts[i] || 0;
-    const c = currentParts[i] || 0;
-    if (l > c) return 1;
-    if (l < c) return -1;
-  }
-  return 0;
-};
+function CopyValue({
+  value,
+  label,
+  description,
+}: {
+  value: string;
+  label?: string;
+  description?: string;
+}) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const copy = async () => {
+    if (!(await copyToClipboard(value))) {
+      useNotificationStore.getState().showNotification(t('notification.copy_failed'), 'error');
+      return;
+    }
+    setCopied(true);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1400);
+  };
+
+  return (
+    <button
+      type="button"
+      title={description}
+      aria-label={t('system_info.copy_value', { value })}
+      aria-description={label}
+      onClick={() => void copy()}
+    >
+      <span>{value}</span>
+      {label && <small>{label}</small>}
+      <span className={styles.copyGlyph} data-copied={copied} aria-hidden="true">
+        <IconCopy size={14} />
+        <IconCheck size={14} />
+      </span>
+      <span className="visually-hidden" role="status">
+        {copied ? t('auth_login.copied') : ''}
+      </span>
+    </button>
+  );
+}
 
 export function SystemPage() {
   const { t, i18n } = useTranslation();
-  const { showNotification, showConfirmation } = useNotificationStore();
+  const showNotification = useNotificationStore((state) => state.showNotification);
+  const showConfirmation = useNotificationStore((state) => state.showConfirmation);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
-  const auth = useAuthStore();
+  const connectionStatus = useAuthStore((state) => state.connectionStatus);
+  const apiBase = useAuthStore((state) => state.apiBase);
+  const managementKey = useAuthStore((state) => state.managementKey);
+  const serverVersion = useAuthStore((state) => state.serverVersion);
+  const serverBuildDate = useAuthStore((state) => state.serverBuildDate);
+  const logout = useAuthStore((state) => state.logout);
   const config = useConfigStore((state) => state.config);
   const fetchConfig = useConfigStore((state) => state.fetchConfig);
-  const clearCache = useConfigStore((state) => state.clearCache);
   const updateConfigValue = useConfigStore((state) => state.updateConfigValue);
 
   const models = useModelsStore((state) => state.models);
-  const modelsLoading = useModelsStore((state) => state.loading);
-  const modelsError = useModelsStore((state) => state.error);
+  const modelsStoreLoading = useModelsStore((state) => state.loading);
   const fetchModelsFromStore = useModelsStore((state) => state.fetchModels);
 
   const [modelStatus, setModelStatus] = useState<{
-    type: 'success' | 'warning' | 'error' | 'muted';
+    type: 'warning' | 'error';
     message: string;
   }>();
+  const [modelsRequestLoading, setModelsRequestLoading] = useState(false);
+  const [syncingModelCatalog, setSyncingModelCatalog] = useState(false);
+  const modelsLoading = modelsStoreLoading || modelsRequestLoading;
   const [requestLogModalOpen, setRequestLogModalOpen] = useState(false);
   const [requestLogDraft, setRequestLogDraft] = useState(false);
   const [requestLogTouched, setRequestLogTouched] = useState(false);
@@ -101,21 +166,35 @@ export function SystemPage() {
   const [checkingVersion, setCheckingVersion] = useState(false);
 
   const versionTapCount = useRef(0);
+  const modelsRequestId = useRef(0);
+  const catalogRequestId = useRef(0);
   const versionTapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const otherLabel = useMemo(
-    () => (i18n.language?.toLowerCase().startsWith('zh') ? '其他' : 'Other'),
-    [i18n.language]
+  const pageRef = useRevealGroup<HTMLDivElement>();
+  const [query, setQuery] = useState('');
+  const filteredModels = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    if (!term) return models;
+    return models.filter(({ name, alias, displayName }) =>
+      [name, alias, displayName].some((value) => value?.toLowerCase().includes(term))
+    );
+  }, [models, query]);
+  const otherLabel = t('system_info.other_models');
+  const groupedModels = useMemo(
+    () => classifyModels(filteredModels, { otherLabel }),
+    [filteredModels, otherLabel]
   );
-  const groupedModels = useMemo(() => classifyModels(models, { otherLabel }), [models, otherLabel]);
   const requestLogEnabled = config?.requestLog ?? false;
   const requestLogDirty = requestLogDraft !== requestLogEnabled;
-  const canEditRequestLog = auth.connectionStatus === 'connected' && Boolean(config);
+  const canEditRequestLog = connectionStatus === 'connected' && Boolean(config);
 
   const appVersion = __APP_VERSION__ || t('system_info.version_unknown');
-  const apiVersion = auth.serverVersion || t('system_info.version_unknown');
+  const apiVersion = serverVersion || t('system_info.version_unknown');
   const buildTime =
-    formatDateTimeValue(auth.serverBuildDate, i18n.language) || t('system_info.version_unknown');
+    formatDateTimeValue(serverBuildDate, i18n.language) || t('system_info.version_unknown');
+
+  const connectionLabel =
+    connectionStatus === 'error' ? t('common.error') : t(`common.${connectionStatus}_status`);
 
   const getIconForCategory = (categoryId: string): string | null => {
     const iconEntry = MODEL_CATEGORY_ICONS[categoryId];
@@ -124,10 +203,17 @@ export function SystemPage() {
     return resolvedTheme === 'dark' ? iconEntry.dark : iconEntry.light;
   };
 
-  const resolveApiKeysForModels = useApiKeysForModels();
+  const resolveApiKey = useApiKeyForModels();
 
-  const fetchModels = async ({ forceRefresh = false }: { forceRefresh?: boolean } = {}) => {
-    if (auth.connectionStatus !== 'connected') {
+  const fetchModels = async ({
+    forceRefresh = false,
+    notify = false,
+  }: { forceRefresh?: boolean; notify?: boolean } = {}) => {
+    const requestId = ++modelsRequestId.current;
+    const revision = apiClient.getConnectionRevision();
+    const isCurrent = () =>
+      requestId === modelsRequestId.current && revision === apiClient.getConnectionRevision();
+    if (connectionStatus !== 'connected') {
       setModelStatus({
         type: 'warning',
         message: t('notification.connection_required'),
@@ -135,28 +221,56 @@ export function SystemPage() {
       return;
     }
 
-    if (!auth.apiBase) {
+    if (!apiBase) {
       showNotification(t('notification.connection_required'), 'warning');
       return;
     }
 
-    setModelStatus({ type: 'muted', message: t('system_info.models_loading') });
+    setModelStatus(undefined);
+    setModelsRequestLoading(true);
     try {
-      const apiKeys = await resolveApiKeysForModels({ force: forceRefresh });
-      const primaryKey = apiKeys[0];
-      const list = await fetchModelsFromStore(auth.apiBase, primaryKey, forceRefresh);
-      const hasModels = list.length > 0;
-      setModelStatus({
-        type: hasModels ? 'success' : 'warning',
-        message: hasModels
-          ? t('system_info.models_count', { count: list.length })
-          : t('system_info.models_empty'),
-      });
+      const list = await fetchModelsFromStore(apiBase, resolveApiKey, forceRefresh);
+      if (!isCurrent()) return;
+      if (notify) {
+        showNotification(
+          t('system_info.models_refresh_success', { count: list.length }),
+          'success'
+        );
+      }
     } catch (err: unknown) {
+      if (!isCurrent()) return;
       const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
       const suffix = message ? `: ${message}` : '';
       const text = `${t('system_info.models_error')}${suffix}`;
       setModelStatus({ type: 'error', message: text });
+      if (notify) showNotification(text, 'error');
+    } finally {
+      if (isCurrent()) setModelsRequestLoading(false);
+    }
+  };
+
+  const handleCatalogRefresh = async () => {
+    if (syncingModelCatalog || modelsLoading || connectionStatus !== 'connected') return;
+    const requestId = ++catalogRequestId.current;
+    const revision = apiClient.getConnectionRevision();
+    const isCurrent = () =>
+      requestId === catalogRequestId.current && revision === apiClient.getConnectionRevision();
+    setSyncingModelCatalog(true);
+    try {
+      await modelsApi.refreshCatalog(isCurrent);
+      if (!isCurrent()) return;
+      await fetchModels({ forceRefresh: true });
+      if (!isCurrent()) return;
+      showNotification(t('system_info.models_catalog_refresh_success'), 'success');
+    } catch (error: unknown) {
+      if (!isCurrent()) return;
+      const message = error instanceof Error ? error.message : '';
+      showNotification(
+        `${t('system_info.models_catalog_refresh_failed')}${message ? `: ${message}` : ''}`,
+        'error'
+      );
+    } finally {
+      if (isCurrent()) setSyncingModelCatalog(false);
     }
   };
 
@@ -167,7 +281,7 @@ export function SystemPage() {
       variant: 'danger',
       confirmText: t('common.confirm'),
       onConfirm: () => {
-        auth.logout();
+        logout();
         if (typeof localStorage === 'undefined') return;
         const keysToRemove = [STORAGE_KEY_AUTH, 'isLoggedIn', 'apiBase', 'apiUrl', 'managementKey'];
         keysToRemove.forEach((key) => localStorage.removeItem(key));
@@ -213,19 +327,19 @@ export function SystemPage() {
       return;
     }
 
-    const previous = requestLogEnabled;
+    const revision = apiClient.getConnectionRevision();
     setRequestLogSaving(true);
-    updateConfigValue('request-log', requestLogDraft);
 
     try {
       await configApi.updateRequestLog(requestLogDraft);
-      clearCache('request-log');
+      if (revision !== apiClient.getConnectionRevision()) return;
+      updateConfigValue('request-log', requestLogDraft);
       showNotification(t('notification.request_log_updated'), 'success');
       setRequestLogModalOpen(false);
     } catch (error: unknown) {
+      if (revision !== apiClient.getConnectionRevision()) return;
       const message =
         error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-      updateConfigValue('request-log', previous);
       showNotification(
         `${t('notification.update_failed')}${message ? `: ${message}` : ''}`,
         'error'
@@ -241,7 +355,7 @@ export function SystemPage() {
       const data = await versionApi.checkLatest();
       const latestRaw = data?.['latest-version'] ?? data?.latest_version ?? data?.latest ?? '';
       const latest = typeof latestRaw === 'string' ? latestRaw : String(latestRaw ?? '');
-      const comparison = compareVersions(latest, auth.serverVersion);
+      const comparison = compareVersions(latest, serverVersion);
 
       if (!latest) {
         showNotification(t('system_info.version_check_error'), 'error');
@@ -254,7 +368,7 @@ export function SystemPage() {
       }
 
       if (comparison > 0) {
-        showNotification(t('system_info.version_update_available', { version: latest }), 'warning');
+        showNotification(t('system_info.version_update_available', { version: latest }), 'info');
       } else {
         showNotification(t('system_info.version_is_latest'), 'success');
       }
@@ -266,7 +380,7 @@ export function SystemPage() {
     } finally {
       setCheckingVersion(false);
     }
-  }, [auth.serverVersion, showNotification, t]);
+  }, [serverVersion, showNotification, t]);
 
   useEffect(() => {
     fetchConfig().catch(() => {
@@ -289,187 +403,200 @@ export function SystemPage() {
   }, []);
 
   useEffect(() => {
+    setModelsRequestLoading(false);
+    setSyncingModelCatalog(false);
     fetchModels();
+    return () => {
+      modelsRequestId.current += 1;
+      catalogRequestId.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth.connectionStatus, auth.apiBase]);
+  }, [connectionStatus, apiBase, managementKey]);
 
   return (
-    <div className={styles.container}>
-      <h1 className={styles.pageTitle}>{t('system_info.title')}</h1>
-      <div className={styles.content}>
-        <Card className={styles.aboutCard}>
-          <div className={styles.aboutHeader}>
-            <img src={INLINE_LOGO_JPEG} alt="CPAMC" className={styles.aboutLogo} />
-            <div className={styles.aboutTitle}>{t('system_info.about_title')}</div>
+    <div className={styles.page} ref={pageRef}>
+      <header className={styles.header} data-reveal>
+        <div className={styles.identity}>
+          <h1>{t('system_info.title')}</h1>
+          <div className={styles.connection} data-status={connectionStatus}>
+            <span role="status">{connectionLabel}</span>
+            {apiBase && (
+              <>
+                <span className={styles.dot} aria-hidden="true">
+                  ·
+                </span>
+                <CopyValue key={apiBase} value={apiBase} />
+              </>
+            )}
+            {config?.serverId && (
+              <>
+                <span className={styles.dot} aria-hidden="true">
+                  ·
+                </span>
+                <span className={styles.deployment}>
+                  {t('config_management.visual.serverExtras.serverId.label')} {config.serverId}
+                </span>
+              </>
+            )}
           </div>
+        </div>
+        <Button
+          type="button"
+          className={styles.update}
+          onClick={() => void handleVersionCheck()}
+          loading={checkingVersion}
+        >
+          {!checkingVersion && <IconRefreshCw size={14} />}
+          {t('system_info.version_check_button')}
+        </Button>
+      </header>
 
-          <div className={styles.aboutInfoGrid}>
-            <button
-              type="button"
-              className={`${styles.infoTile} ${styles.tapTile}`}
-              onClick={handleInfoVersionTap}
-            >
-              <div className={styles.tileHeader}>
-                <div className={styles.tileLabel}>{t('footer.version')}</div>
-              </div>
-              <div className={styles.tileValue}>{appVersion}</div>
-            </button>
+      <section className={styles.panorama} data-reveal>
+        <h2>{t('system_info.about_title')}</h2>
+        <div className={styles.versions}>
+          <button type="button" onClick={handleInfoVersionTap}>
+            <span>{t('footer.version')}</span>
+            <strong>{appVersion}</strong>
+          </button>
+          <div>
+            <span>{t('footer.api_version')}</span>
+            <strong>{apiVersion}</strong>
+          </div>
+          <div>
+            <span>{t('footer.build_date')}</span>
+            <strong>{buildTime}</strong>
+          </div>
+        </div>
+      </section>
 
-            <div className={styles.infoTile}>
-              <div className={styles.tileHeader}>
-                <div className={styles.tileLabel}>{t('footer.api_version')}</div>
+      <div className={styles.workspace}>
+        <section data-reveal>
+          <header className={styles.catalogHeader}>
+            <div className={styles.heading}>
+              <h2>{t('system_info.models_title')}</h2>
+              <InfoTip
+                content={t('system_info.models_desc')}
+                label={t('system_info.models_title')}
+              />
+              {models.length > 0 && (
+                <span className={styles.total} role="status">
+                  <span aria-hidden="true">{filteredModels.length}</span>
+                  <span className="visually-hidden">
+                    {t('system_info.models_count', { count: filteredModels.length })}
+                  </span>
+                </span>
+              )}
+            </div>
+            <div className={styles.actions}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => void fetchModels({ forceRefresh: true, notify: true })}
+                loading={modelsLoading}
+                disabled={syncingModelCatalog || connectionStatus !== 'connected'}
+              >
+                {!modelsLoading && <IconRefreshCw size={15} />}
+                {t('system_info.models_refresh_button')}
+              </Button>
+              <Tooltip content={t('system_info.models_catalog_refresh_hint')}>
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className={styles.tileAction}
-                  onClick={() => void handleVersionCheck()}
-                  loading={checkingVersion}
-                  title={t('system_info.version_check_button')}
-                  aria-label={t('system_info.version_check_button')}
+                  onClick={() => void handleCatalogRefresh()}
+                  loading={syncingModelCatalog}
+                  disabled={modelsLoading || connectionStatus !== 'connected'}
                 >
-                  {t('system_info.version_check_button')}
+                  {!syncingModelCatalog && <IconDownload size={15} />}
+                  {t('system_info.models_catalog_refresh_button')}
                 </Button>
-              </div>
-              <div className={styles.tileValue}>{apiVersion}</div>
+              </Tooltip>
             </div>
-
-            <div className={styles.infoTile}>
-              <div className={styles.tileLabel}>{t('footer.build_date')}</div>
-              <div className={styles.tileValue}>{buildTime}</div>
+          </header>
+          <div className={styles.toolbar}>
+            <div className={styles.search}>
+              <IconSearch size={17} />
+              <Input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder={t('system_info.models_search')}
+                aria-label={t('system_info.models_search')}
+              />
             </div>
-
-            <div className={styles.infoTile}>
-              <div className={styles.tileLabel}>{t('connection.status')}</div>
-              <div className={styles.tileValue}>{t(`common.${auth.connectionStatus}_status`)}</div>
-              <div className={styles.tileSub}>{auth.apiBase || '-'}</div>
-            </div>
+            <Link to="/config?field=modelCatalog">
+              <IconSlidersHorizontal size={15} />
+              {t('system_info.models_catalog_sources_link')}
+            </Link>
           </div>
-        </Card>
 
-        <Card title={t('system_info.quick_links_title')}>
-          <p className={styles.sectionDescription}>{t('system_info.quick_links_desc')}</p>
-          <div className={styles.quickLinks}>
-            <a
-              href="https://github.com/router-for-me/CLIProxyAPI"
-              target="_blank"
-              rel="noopener noreferrer"
-              className={styles.linkCard}
-            >
-              <div className={`${styles.linkIcon} ${styles.github}`}>
-                <IconGithub size={22} />
-              </div>
-              <div className={styles.linkContent}>
-                <div className={styles.linkTitle}>
-                  {t('system_info.link_main_repo')}
-                  <IconExternalLink size={14} />
-                </div>
-                <div className={styles.linkDesc}>{t('system_info.link_main_repo_desc')}</div>
-              </div>
-            </a>
-
-            <a
-              href="https://github.com/router-for-me/Cli-Proxy-API-Management-Center"
-              target="_blank"
-              rel="noopener noreferrer"
-              className={styles.linkCard}
-            >
-              <div className={`${styles.linkIcon} ${styles.github}`}>
-                <IconCode size={22} />
-              </div>
-              <div className={styles.linkContent}>
-                <div className={styles.linkTitle}>
-                  {t('system_info.link_webui_repo')}
-                  <IconExternalLink size={14} />
-                </div>
-                <div className={styles.linkDesc}>{t('system_info.link_webui_repo_desc')}</div>
-              </div>
-            </a>
-
-            <a
-              href="https://help.router-for.me/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className={styles.linkCard}
-            >
-              <div className={`${styles.linkIcon} ${styles.docs}`}>
-                <IconBookOpen size={22} />
-              </div>
-              <div className={styles.linkContent}>
-                <div className={styles.linkTitle}>
-                  {t('system_info.link_docs')}
-                  <IconExternalLink size={14} />
-                </div>
-                <div className={styles.linkDesc}>{t('system_info.link_docs_desc')}</div>
-              </div>
-            </a>
-          </div>
-        </Card>
-
-        <Card
-          title={t('system_info.models_title')}
-          extra={
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => fetchModels({ forceRefresh: true })}
-              loading={modelsLoading}
-            >
-              {t('common.refresh')}
-            </Button>
-          }
-        >
-          <p className={styles.sectionDescription}>{t('system_info.models_desc')}</p>
-          {modelStatus && (
-            <div className={`status-badge ${modelStatus.type}`}>{modelStatus.message}</div>
-          )}
-          {modelsError && <div className="error-box">{modelsError}</div>}
-          {modelsLoading ? (
-            <div className="hint">{t('common.loading')}</div>
-          ) : models.length === 0 ? (
-            <div className="hint">{t('system_info.models_empty')}</div>
-          ) : (
-            <div className="item-list">
-              {groupedModels.map((group) => {
-                const iconSrc = getIconForCategory(group.id);
-                return (
-                  <div key={group.id} className="item-row">
-                    <div className="item-meta">
-                      <div className={styles.groupTitle}>
-                        {iconSrc && <img src={iconSrc} alt="" className={styles.groupIcon} />}
-                        <span className="item-title">{group.label}</span>
-                      </div>
-                      <div className="item-subtitle">
-                        {t('system_info.models_count', { count: group.items.length })}
-                      </div>
-                    </div>
-                    <div className={styles.modelTags}>
-                      {group.items.map((model) => (
-                        <span
-                          key={`${model.name}-${model.alias ?? 'default'}`}
-                          className={styles.modelTag}
-                          title={model.description || ''}
-                        >
-                          <span className={styles.modelName}>{model.name}</span>
-                          {model.alias && <span className={styles.modelAlias}>{model.alias}</span>}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
+          {groupedModels.length === 0 && (
+            <div className={styles.notice} role="status" data-tone={modelStatus?.type}>
+              <IconModelCluster size={32} />
+              {models.length > 0
+                ? t('system_info.models_no_matches')
+                : modelsLoading
+                  ? t('system_info.models_loading')
+                  : (modelStatus?.message ?? t('system_info.models_empty'))}
             </div>
           )}
-        </Card>
+          {groupedModels.map((group) => {
+            const icon = getIconForCategory(group.id);
+            return (
+              <div key={group.id} className={styles.family}>
+                <h3>
+                  {icon ? <img src={icon} alt="" /> : <IconModelCluster size={20} />}
+                  {group.label}
+                  <span>{group.items.length}</span>
+                </h3>
+                <ul>
+                  {group.items.map((model) => (
+                    <li key={model.name}>
+                      <CopyValue
+                        value={model.name}
+                        label={model.alias || model.displayName}
+                        description={model.description}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })}
+        </section>
 
-        <Card title={t('system_info.clear_login_title')}>
-          <p className={styles.sectionDescription}>{t('system_info.clear_login_desc')}</p>
-          <div className={styles.clearLoginActions}>
-            <Button variant="danger" onClick={handleClearLoginStorage}>
+        <aside className={styles.sidebar}>
+          <section className={styles.resources} data-reveal>
+            <header>
+              <h2>{t('system_info.quick_links_title')}</h2>
+            </header>
+            <div>
+              {resources.map(({ href, Icon, label }) => (
+                <a href={href} key={href} target="_blank" rel="noopener noreferrer">
+                  <span>
+                    <Icon size={18} />
+                  </span>
+                  <span>{t(label)}</span>
+                  <span aria-hidden="true">
+                    <IconExternalLink size={15} />
+                  </span>
+                </a>
+              ))}
+            </div>
+          </section>
+          <section className={styles.session} data-reveal>
+            <h2>
+              <IconLock size={18} />
+              {t('system_info.clear_login_title')}
+            </h2>
+            <p>{t('system_info.clear_login_desc')}</p>
+            <Button variant="ghost" onClick={handleClearLoginStorage} fullWidth>
+              <IconTrash2 size={15} />
               {t('system_info.clear_login_button')}
             </Button>
-          </div>
-        </Card>
+          </section>
+        </aside>
       </div>
 
       <Modal
