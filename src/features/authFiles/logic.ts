@@ -4,10 +4,11 @@
  */
 
 import type { AuthFileItem } from '@/types';
-import { isPluginQuotaFile, resolveAuthProvider } from '@/utils/quota';
+import { isPluginQuotaFile, normalizeQuotaProviderKey, resolveAuthProvider } from '@/utils/quota';
 import {
   QUOTA_PROVIDER_TYPES,
   getAuthFileStatusMessage,
+  isRuntimeOnlyAuthFile,
   normalizeProviderKey,
   type AuthFileQuotaFilter,
   type QuotaProviderType,
@@ -37,11 +38,33 @@ export const resolveAuthFileQuotaType = (
     return 'plugin';
   }
   if (QUOTA_PROVIDER_TYPES.has(provider as QuotaProviderType)) {
-    if (filter !== 'all' && provider !== filter) return null;
+    if (filter !== 'all' && provider !== normalizeQuotaProviderKey(filter)) return null;
     return provider as QuotaProviderType;
   }
 
   return null;
+};
+
+const matchesField = (value: unknown, needle: string, wildcard: RegExp | null): boolean => {
+  if (value === null || value === undefined || value === '') return false;
+  const content = String(value);
+  return wildcard ? wildcard.test(content) : content.toLowerCase().includes(needle);
+};
+
+const matchesAuthFileSearchPrepared = (
+  file: AuthFileItem,
+  needle: string,
+  wildcard: RegExp | null
+): boolean => {
+  if (!needle) return true;
+  return (
+    matchesField(file.name, needle, wildcard) ||
+    matchesField(file.type, needle, wildcard) ||
+    matchesField(file.provider, needle, wildcard) ||
+    matchesField(file.email, needle, wildcard) ||
+    matchesField(file.projectId, needle, wildcard) ||
+    matchesField(getAuthFileStatusMessage(file), needle, wildcard)
+  );
 };
 
 /**
@@ -52,30 +75,17 @@ export const matchesAuthFileSearch = (
   file: AuthFileItem,
   term: string,
   wildcard: RegExp | null
-): boolean => {
-  if (!term) return true;
-  const needle = term.toLowerCase();
-  return [
-    file.name,
-    file.type,
-    file.provider,
-    file.email,
-    file.projectId,
-    getAuthFileStatusMessage(file),
-  ].some((value) => {
-    const content = (value || '').toString();
-    return wildcard ? wildcard.test(content) : content.toLowerCase().includes(needle);
-  });
-};
+): boolean => matchesAuthFileSearchPrepared(file, term.toLowerCase(), wildcard);
 
 /** 返回新数组，不改动入参。未知 mode 原序返回拷贝。 */
 export const sortAuthFiles = (files: AuthFileItem[], mode: AuthFilesSortMode): AuthFileItem[] => {
   const copy = [...files];
   if (mode === 'default') {
+    const providerKeys = new Map(
+      copy.map((file) => [file, normalizeProviderKey(String(file.provider ?? file.type ?? 'unknown'))])
+    );
     copy.sort((a, b) => {
-      const providerA = normalizeProviderKey(String(a.provider ?? a.type ?? 'unknown'));
-      const providerB = normalizeProviderKey(String(b.provider ?? b.type ?? 'unknown'));
-      const providerCompare = providerA.localeCompare(providerB);
+      const providerCompare = (providerKeys.get(a) ?? '').localeCompare(providerKeys.get(b) ?? '');
       if (providerCompare !== 0) return providerCompare;
       return a.name.localeCompare(b.name);
     });
@@ -95,3 +105,25 @@ export const sortAuthFiles = (files: AuthFileItem[], mode: AuthFilesSortMode): A
   }
   return copy;
 };
+
+export function getAuthFileListResults(
+  statusMatches: AuthFileItem[],
+  provider: string,
+  search: string,
+  sortMode: AuthFilesSortMode
+) {
+  const wildcard = buildWildcardSearch(search);
+  const needle = search.toLowerCase();
+  const matches = statusMatches.filter((file) => {
+    const type = normalizeProviderKey(String(file.type ?? file.provider ?? ''));
+    return (
+      (provider === 'all' || type === provider) &&
+      matchesAuthFileSearchPrepared(file, needle, wildcard)
+    );
+  });
+  const sorted = sortAuthFiles(matches, sortMode);
+  const selectableNames = sorted
+    .filter((file) => !isRuntimeOnlyAuthFile(file))
+    .map((file) => file.name);
+  return { sorted, selectableNames };
+}

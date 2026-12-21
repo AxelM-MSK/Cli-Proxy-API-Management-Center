@@ -9,7 +9,7 @@ export type QuotaHeaderProps = {
   attentionCount: number;
   refreshing: boolean;
   disableControls: boolean;
-  onRefreshAll: () => void;
+  onRefreshPage: () => void;
   /** Email masking toggle; omitted = no toggle rendered. */
   showEmails?: boolean;
   onToggleEmails?: () => void;
@@ -29,7 +29,7 @@ export function QuotaHeader(props: QuotaHeaderProps) {
     attentionCount,
     refreshing,
     disableControls,
-    onRefreshAll,
+    onRefreshPage,
     showEmails,
     onToggleEmails,
   } = props;
@@ -84,11 +84,11 @@ export function QuotaHeader(props: QuotaHeaderProps) {
         <button
           type="button"
           className={styles.primaryAction}
-          onClick={onRefreshAll}
+          onClick={onRefreshPage}
           disabled={disableControls || refreshing}
         >
           <IconRefreshCw size={14} className={refreshing ? styles.spinning : undefined} />
-          {t('quota_management.refresh_all_credentials')}
+          {t('quota_management.refresh_page_quotas')}
         </button>
       </div>
     </header>
