@@ -10,6 +10,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import {
   accountIdFor,
   accountOf,
@@ -216,7 +217,11 @@ describe('access gate with history on', () => {
         if (path === '/v1/messages') {
           const started = new Date().toISOString();
           setTimeout(() => {
-            json({ usage: { input_tokens: 7, output_tokens: 3 } });
+            // Like CLIProxyAPI v8: compressed whenever the caller accepts it.
+            const reply = JSON.stringify({ usage: { input_tokens: 7, output_tokens: 3 } });
+            const gzip = /gzip/.test(String(req.headers['accept-encoding'] ?? ''));
+            res.writeHead(200, { 'content-type': 'application/json', ...(gzip ? { 'content-encoding': 'gzip' } : {}) });
+            res.end(gzip ? gzipSync(reply) : reply);
             // The gateway publishes its usage record right after the response.
             queue.push({
               timestamp: started, latency_ms: 50, source: 'it@example.com', auth_index: 'idx-it', provider: 'claude',
@@ -271,13 +276,19 @@ describe('access gate with history on', () => {
   test('turns usage statistics on and names the serving account on the usage line', async () => {
     const r = await fetch(`http://127.0.0.1:${gatePort}/v1/messages`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${CLIENT_KEY}`, 'content-type': 'application/json' },
+      headers: {
+        authorization: `Bearer ${CLIENT_KEY}`,
+        'content-type': 'application/json',
+        // What Claude Code sends; the gate must still be able to read the token counts.
+        'accept-encoding': 'gzip, deflate, br, zstd',
+      },
       body: JSON.stringify({ model: 'claude-x' }),
     });
     expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ usage: { input_tokens: 7, output_tokens: 3 } });
     for (let i = 0; i < 50 && lines('usage').length === 0; i++) await new Promise((res) => setTimeout(res, 100));
     const [usage] = lines('usage');
-    expect(usage).toMatchObject({ model: 'claude-x', inputTokens: 7, account: 'it***@example.com', accountId: accountIdFor('claude', 'it@example.com') });
+    expect(usage).toMatchObject({ model: 'claude-x', inputTokens: 7, outputTokens: 3, account: 'it***@example.com', accountId: accountIdFor('claude', 'it@example.com') });
     const [ledger] = lines('accounts');
     expect(ledger).toMatchObject({ account: 'it***@example.com', inputTokens: 7, outputTokens: 3 });
     expect(JSON.stringify(ledger)).not.toContain(CLIENT_KEY);

@@ -841,6 +841,8 @@ const server = createServer(async (req, res) => {
     tapRequest(req);
   }
   const headers = forwardHeaders(req, target.inject);
+  // trackUsage reads the token counts from the reply, so the gateway must not compress it.
+  if (v1) headers['accept-encoding'] = 'identity';
   let port = target.port;
   const routed = routable && body && upstreamFor(APP_ACCOUNTS, { ...appCaller(req), model: bodyModel(body) });
   if (routed) {
